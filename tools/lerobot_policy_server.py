@@ -222,14 +222,82 @@ def state_for(state: list, sentence: str, state_dim: int) -> list:
     return [*state, *(1.0 if sentence == own else 0.0 for own in TRAY_SENTENCES)]
 
 
+CHUNK_LOG_ENV = "LEROBOT_CHUNK_LOG"
+
+
+class ChunkLog:
+    """One line `episode_seed action_position` per model call, written as it happens (so the last episode is complete without
+    a close). Checks the number of actions executed per prediction: positions in an episode are 0, K, 2K, ... Off unless the
+    environment variable names a file; the file is opened with mode "x" and an existing one is refused, never overwritten."""
+
+    def __init__(self, path) -> None:
+        try:
+            self._file = open(path, "x", encoding="utf-8")  # noqa: SIM115  kept open for the life of the server
+        except OSError as err:
+            raise SystemExit(f"FAIL: cannot create the chunk log {path}: {err}") from None
+        self._context = (-1, -1)
+
+    def at(self, episode_seed: int, action_position: int) -> None:
+        self._context = (episode_seed, action_position)
+
+    def wrap(self, policy) -> None:
+        """Count calls of the method the policy's own select_action uses (SmolVLA `_get_action_chunk`, ACT `predict_action_chunk`).
+        A LoRA-wrapped policy is unwrapped first: an attribute set on the wrapper is not the one the base policy looks up."""
+        target = policy
+        while hasattr(target, "get_base_model"):
+            target = target.get_base_model()
+        for name in ("_get_action_chunk", "predict_action_chunk"):
+            original = getattr(target, name, None)
+            if original is not None:
+                break
+        else:
+            raise SystemExit("FAIL: the policy has neither _get_action_chunk nor predict_action_chunk to count")
+
+        def counted(*args, **kwargs):
+            self._file.write(f"{self._context[0]} {self._context[1]}\n")
+            self._file.flush()
+            return original(*args, **kwargs)
+
+        setattr(target, name, counted)
+
+
+FP32_EXPERT_ENV = "LEROBOT_FP32_EXPERT"
+
+
+def _apply_fp32_expert() -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import smolvla_fp32_expert
+
+    smolvla_fp32_expert.apply()
+
+
+def fp32_expert_from_env(environ, apply=_apply_fp32_expert) -> bool:
+    """LEROBOT_FP32_EXPERT=1 builds SmolVLA's expert in fp32 (as tools/smolvla_fp32_expert.py does in training); unset or 0 leaves it."""
+    value = environ.get(FP32_EXPERT_ENV, "0")
+    if value not in ("0", "1"):
+        raise SystemExit(f"FAIL: {FP32_EXPERT_ENV} must be 0 or 1, not {value!r}")
+    if value == "1":
+        apply()
+    return value == "1"
+
+
+def chunk_log_from_env(environ) -> ChunkLog | None:
+    path = environ.get(CHUNK_LOG_ENV)
+    return ChunkLog(path) if path else None
+
+
 def serve(checkpoint: str, camera_key: str | None, device: str = "cpu", n_action_steps: int | None = None,
           temporal_ensemble: float | None = None, cameras: list[str] | None = None) -> int:
     import numpy as np
 
     stdout = isolate_protocol_stdout()      # before anything is imported: library prints go to stderr
     named = () if cameras is None else (cameras,)
+    fp32_expert_from_env(os.environ, _apply_fp32_expert)    # before the policy is built, or the fp32 weights are rounded to bf16 at load
     torch, policy, pre, post, camera_key, state_key = load(checkpoint, camera_key, device, n_action_steps, temporal_ensemble,
                                                            *named)
+    chunk_log = chunk_log_from_env(os.environ)
+    if chunk_log is not None:
+        chunk_log.wrap(policy)
     stdin = sys.stdin.buffer
     features = getattr(getattr(policy, "config", None), "input_features", None)     # test doubles carry none
     state_dim = int(features[state_key].shape[0]) if features else None
@@ -280,6 +348,8 @@ def serve(checkpoint: str, camera_key: str | None, device: str = "cpu", n_action
                      **{key: torch.from_numpy(value.copy()).permute(2, 0, 1).float() / 255.0
                         for key, value in feeds.items()},
                      "task": header["sentence"]}
+            if chunk_log is not None:
+                chunk_log.at(episode_seed, action_position - 1)
             with torch.no_grad():
                 action = post(policy.select_action(pre(batch)))
             action = np.asarray(action.detach().cpu(), dtype=float).reshape(-1)

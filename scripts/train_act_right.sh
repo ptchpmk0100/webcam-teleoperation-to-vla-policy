@@ -22,7 +22,7 @@ STATE_DIM=6
 SKIP=${3-$DEFAULT_SKIP}
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) || exit 1
 
-selection=$(env -u PYTHONPATH uv run --project "$REPO" python - "$EXP" "$MIX" "$SKIP" <<'PY'
+selection=$(env -u PYTHONPATH uv run --project "$REPO" python - "$EXP" "$MIX" "$SKIP" "$STATE_DIM" <<'PY'
 import hashlib
 import json
 import sys
@@ -103,15 +103,45 @@ if not selected:
     fail("no episodes selected after applying SKIP_SEEDS", 2)
 if source_digest != tasks_digest:
     fail(f"source.tasks_json_sha256 in {sidecar} does not match {tasks}", 2)
+info = Path(sys.argv[1]) / "dataset/meta/info.json"
+try:
+    shape = json.loads(info.read_text(encoding="utf-8"))["features"]["observation.state"]["shape"]
+    if not isinstance(shape, list) or len(shape) != 1 or type(shape[0]) is not int:
+        raise ValueError("expected observation.state shape as a list of one integer")
+except (OSError, ValueError, TypeError, KeyError, RecursionError) as err:
+    fail(f"{info}: {err}", 1)
+if shape[0] != int(sys.argv[4]):
+    fail(f"{info}: state has {shape[0]} values but this run needs {sys.argv[4]} (TRAY={tray}; the all-tray run needs the export from scripts/add_tray_state.py)", 2)
 print(len(selected), ",".join(selected))
 PY
 ) || exit "$?"
 read -r COUNT EPS <<< "$selection"
 printf 'Selected %s episodes from %s\n' "$COUNT" "$EXP"
 
-while nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '{exit !($1>1500)}'; do sleep 60; done
+# Start only when no GPU job process exists and three readings, 20 s apart, are all at or under 1500 MiB; one busy reading
+# starts the count again. A single reading could fall in the gap between two scorings of a chain and start training on top.
+# One line per minute says what it waits for (a process id, or the GPU memory in use); there is no time cap.
+quiet=0
+while (( quiet < 3 )); do
+  busy=
+  if pids=$(pgrep -f -- '-m (lerobot\.scripts\.lerobot_train|rll\.sort_harness)( |$)'); then
+    busy="pid ${pids%%$'\n'*}"
+  else
+    used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits)
+    if awk '{exit !($1>1500)}' <<< "$used"; then busy="GPU memory ${used%%$'\n'*} MiB in use"; fi
+  fi
+  if [[ -n $busy ]]; then
+    quiet=0
+    printf 'waiting for GPU job: %s\n' "$busy"
+    sleep 60
+  else
+    quiet=$((quiet + 1))
+    (( quiet < 3 )) && sleep 20
+  fi
+done
 F=$(env -u PYTHONPATH uv run --project "$REPO" python -c 'import sys; from pathlib import Path; from rll.run_folder import new_run_folder; print(new_run_folder(Path("runs"), "sort-act-" + sys.argv[1]))' "$TRAY") || exit "$?"
 printf 'folder %s export %s episodes %s\n' "$F" "$EXP" "$EPS" > "$F/started.txt" || exit "$?"
+printf 'Run folder: %s\n' "$F"
 
 while true; do
   memgate run 4000 -- bash -c '

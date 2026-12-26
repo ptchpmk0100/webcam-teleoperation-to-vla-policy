@@ -5,8 +5,12 @@ joint positions, the sentence and the front and wrist images, never the cube pos
 diagonal can exceed the successes (a cube still moving or still held is in a tray but not sorted).
 
 Policies: `do-nothing`, `random`, `expert` (scripted, reads the simulator state: a reference row), `lerobot:CHECKPOINT_DIR`,
-`lerobot-cuda:CHECKPOINT_DIR` (ACT or SmolVLA, served with `--cameras front,wrist`) and `pipe:COMMAND`. Seeds: `--seeds dev`
-(60000-60099, default), `tune` (9900-9999) or `held-out` (70000-70099, needs `--checkpoint LABEL`). `--trial N` runs the
+`lerobot-cuda:CHECKPOINT_DIR` (ACT or SmolVLA, served with `--cameras front,wrist`; a checkpoint must be fed both cameras unless
+`--one-camera front` declares a front-only one such as run H's VQ-BeT: then exactly that camera, stored as `one_camera` in result.json)
+and `pipe:COMMAND`. Seeds: `--seeds dev`
+(60000-60099, default), `tune` (9900-9999), `held-out` (70000-70099, needs `--checkpoint LABEL`) or `video` (80000-80019, the clips
+of the sorting video: scored with its null checks but a diagnosis that cannot pass and exits 1, which `check` refuses; `--video` takes at
+most 10 seeds of it per call, so 20 clips need two calls). `--trial N` runs the
 first N seeds of dev or tune to try things out: the result says so, cannot pass and the command exits 1. Do-nothing and
 random null checks run per tray on the same seeds. Writes a new folder under runs/ (result.json, table.txt, and for
 `--seeds list:S1,S2,...` replays sorting demonstration seeds (9400-9899) on the one tray named by `--tray`, for the memorize test:
@@ -21,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -39,6 +44,7 @@ from rll.seeds import (
     SORT_DEV_SEEDS,
     SORT_HELD_OUT_SEEDS,
     SORT_TUNE_SEEDS,
+    VIDEO_SORT_SEEDS,
 )
 from rll.sort_expert import SortExpert
 from rll.sort_scene import (
@@ -52,8 +58,10 @@ from rll.sort_scene import (
     sentence_for,
 )
 
-SEED_BLOCKS = {"dev": SORT_DEV_SEEDS, "tune": SORT_TUNE_SEEDS, "held-out": SORT_HELD_OUT_SEEDS}
+SEED_BLOCKS = {"dev": SORT_DEV_SEEDS, "tune": SORT_TUNE_SEEDS, "held-out": SORT_HELD_OUT_SEEDS, "video": VIDEO_SORT_SEEDS}
+DIAGNOSIS_BLOCK = "video"   # scored for its clips only: cannot pass, `check` refuses it
 ENDS = (*TRAYS, "none")
+SERVED_ENV = ("LEROBOT_FP32_EXPERT",)   # environment variables that change what the policy server loads; recorded in result.json
 
 
 def _cube_bottom(pose) -> float:
@@ -77,7 +85,7 @@ def tray_of(env) -> str:
     return "none"
 
 
-def _trace_row(env, step: int, tray: str) -> dict:
+def _trace_row(env, step: int, tray: str, action, obs) -> dict:
     pose = env.object_pose(TARGET_OBJECT)
     touching = set()
     for contact in env.data.contact[:env.data.ncon]:
@@ -87,7 +95,8 @@ def _trace_row(env, step: int, tray: str) -> dict:
                 touching.add(env.model.body(int(env.model.geom_bodyid[geom])).name)
     return {"step": step, "ee_cube": float(np.linalg.norm(env.ee_position() - pose[:3])),
             "bottom": _cube_bottom(pose), "grasp": {"gripper", "moving_jaw_so101_v1"} <= touching,
-            "in_tray": _inside_tray(pose, TRAYS[tray])}
+            "in_tray": _inside_tray(pose, TRAYS[tray]),
+            "gripper_cmd": float(np.asarray(action, float)[-1]), "gripper_pos": float(np.asarray(obs["joint_pos"], float)[-1])}
 
 
 def run_episode(env, policy, seed: int, tray: str, *, privileged: bool = False, max_steps: int = EPISODE_STEPS,
@@ -115,7 +124,7 @@ def run_episode(env, policy, seed: int, tray: str, *, privileged: bool = False, 
         call_ms.append((time.perf_counter() - started) * 1000.0)
         obs = env.step(action)
         if trace is not None:
-            trace.append(_trace_row(env, step, tray))
+            trace.append(_trace_row(env, step, tray, action, obs))
         if env.success():
             break
     if record is not None:
@@ -185,7 +194,17 @@ def _need_both_cameras(camera_map) -> None:
     _need(fed == set(CAMERAS), f"the checkpoint must be fed the cameras {', '.join(CAMERAS)}; it was fed {sorted(fed) or 'none'}")
 
 
-def _score(env, spec: str, plan: dict, staging: Path, max_steps: int, traces: list | None = None):
+def _need_cameras(camera_map, one_camera: str | None) -> None:
+    """Both cameras, unless the score was declared one-camera: then exactly that camera and no other."""
+    if one_camera is None:
+        _need_both_cameras(camera_map)
+        return
+    fed = set(camera_map.values()) if isinstance(camera_map, dict) else set()
+    _need(fed == {one_camera}, f"the checkpoint must be fed only the camera {one_camera}; it was fed {sorted(fed) or 'none'}")
+
+
+def _score(env, spec: str, plan: dict, staging: Path, max_steps: int, traces: list | None = None,
+           one_camera: str | None = None):
     kind, rest = h.parse_policy(spec)
     if kind == "do-nothing":
         policy = HoldPolicy()
@@ -201,7 +220,7 @@ def _score(env, spec: str, plan: dict, staging: Path, max_steps: int, traces: li
             policy.reset(plan["seeds"][0])          # the reply to a reset names the cameras the server feeds
             camera_map = policy.last_reply.get("cameras")
             if kind in CHECKPOINT_KINDS:
-                _need_both_cameras(camera_map)      # before any episode: a one-camera score is not this task's score
+                _need_cameras(camera_map, one_camera)  # before any episode; a one-camera score only if declared
         for tray in plan["trays"]:
             episodes, call_ms = [], []
             for seed in plan["seeds"]:
@@ -248,6 +267,8 @@ def _table(spec: str, rows, confusion, problems, plan, args) -> str:
     text += "\nnull checks: " + ("pass" if not problems else "FAIL: " + "; ".join(problems))
     if args.trial is not None:
         text += f"\nTRIAL: only {args.trial} seeds; not a score"
+    if args.seeds == DIAGNOSIS_BLOCK:
+        text += "\nDIAGNOSIS: the video seeds, chosen before any render; clips only, not a score"
     if args.seeds.startswith(h.SEED_LIST):
         text += f"\nDIAGNOSIS: the demonstration seeds {', '.join(str(x) for x in plan['seeds'])} replayed on one tray; not a score"
     return text
@@ -277,7 +298,8 @@ def _run(args, argv, seed_blocks, env_factory, max_steps) -> int:
     staging = Path(tempfile.mkdtemp(prefix="sort-harness-"))
     try:
         nulls, problems = _null_checks(env, plan, max_steps)
-        rows, clips, camera_map = _score(env, args.policy, plan, staging, max_steps, traces=traces)
+        rows, clips, camera_map = _score(env, args.policy, plan, staging, max_steps, traces=traces,
+                                         one_camera=args.one_camera)
         for row in rows:
             row["null"] = nulls[row["tray"]]
         confusion = _confusion(rows)
@@ -295,13 +317,15 @@ def _run(args, argv, seed_blocks, env_factory, max_steps) -> int:
                  "clips": clips}, indent=2) + "\n")
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    passed = not problems and args.trial is None and not args.seeds.startswith(h.SEED_LIST)
+    passed = (not problems and args.trial is None and not args.seeds.startswith(h.SEED_LIST)
+              and args.seeds != DIAGNOSIS_BLOCK)
     result = {
         "command": ["env", "-u", "PYTHONPATH", "MUJOCO_GL=egl", "uv", "run", "python", "-m", "rll.sort_harness",
                     *command_args],
         "task": "sort", "policy": args.policy, "seed_block": args.seeds, "seeds": list(plan["seeds"]),
         "checkpoint": args.checkpoint, "trial": args.trial, "max_steps": max_steps, "execution": plan["execution"],
-        "camera_map": camera_map, "seconds": time.time() - started, "trays": rows, "confusion": confusion,
+        "served_env": {name: os.environ[name] for name in SERVED_ENV if name in os.environ},
+        "camera_map": camera_map, "one_camera": args.one_camera, "seconds": time.time() - started, "trays": rows, "confusion": confusion,
         "null_problems": problems, "passed": passed}
     if trace_path is not None:
         try:
@@ -327,6 +351,7 @@ def check_result(data, seed_blocks, max_steps: int) -> None:
     _need(data["task"] == "sort", "task is not 'sort'")
     block = data["seed_block"]
     _need(not str(block).startswith(h.SEED_LIST), "a list of demonstration seeds is a diagnosis, not a score")
+    _need(block != DIAGNOSIS_BLOCK, "video seeds are a diagnosis (clips only), not a score")
     _need(block in seed_blocks, f"unknown seed block {block!r}")
     _need(data["trial"] is None, "a trial run is not a score")
     _need(data["max_steps"] == max_steps, f"the episodes were not run for {max_steps} steps")
@@ -334,7 +359,10 @@ def check_result(data, seed_blocks, max_steps: int) -> None:
     _need(data["seeds"] == seeds, f"the seeds are not the whole {block} block")
     _need(block != "held-out" or bool((data["checkpoint"] or "").strip()), "a held-out score names no checkpoint")
     if str(data["policy"]).split(":", 1)[0] in CHECKPOINT_KINDS:
-        _need_both_cameras(data["camera_map"])
+        one_camera = data.get("one_camera")   # results written before the flag existed have no key: two cameras
+        _need(one_camera is None or (isinstance(one_camera, str) and one_camera in CAMERAS),
+              "one_camera is neither null nor a camera name")
+        _need_cameras(data["camera_map"], one_camera)
     rows = data["trays"]
     names = [row["tray"] for row in rows]
     _need(names == list(TRAYS) or (len(names) == 1 and names[0] in TRAYS), "the trays are not all three or one of them")
@@ -378,11 +406,13 @@ def _parser() -> argparse.ArgumentParser:
     score.add_argument("--policy", required=True,
                        help="do-nothing, random, expert, lerobot:DIR, lerobot-cuda:DIR or pipe:COMMAND")
     score.add_argument("--tray", default=None, help="score one tray (default: each of the three in turn)")
-    score.add_argument("--seeds", default="dev", help="dev (default), tune or held-out")
+    score.add_argument("--seeds", default="dev", help="dev (default), tune, held-out or video (clips only)")
     score.add_argument("--checkpoint", default=None, help="the name of the checkpoint a held-out score belongs to")
     score.add_argument("--trial", type=int, default=None, metavar="N", help="first N seeds only; never passes")
     score.add_argument("--video", default="", help="comma-separated seeds to record for every tray")
     score.add_argument("--trace-out", metavar="PATH", help="write phase traces to this filename inside the new run folder")
+    score.add_argument("--one-camera", choices=CAMERAS, default=None,
+                       help="the checkpoint is trained on this one camera only (run H, VQ-BeT): require exactly that feed")
     score.add_argument("--runs-dir", default="runs", help="parent of the new run folder (default: runs)")
     score.add_argument("--n-action-steps", type=int, default=None, help="lerobot only: actions executed per prediction")
     score.add_argument("--temporal-ensemble", type=float, default=None, help="lerobot only: ACT temporal ensemble")

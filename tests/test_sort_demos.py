@@ -218,3 +218,153 @@ def test_malformed_task_file_returns_one_fail_line(tmp_path, capsys):
     assert output.err == ""
     (line,) = output.out.splitlines()
     assert line.startswith(f"FAIL: cannot read {path}:")
+
+
+class _LateSuccessEnv(FakeEnv):
+    """Succeeds after four steps, so a gripper pattern of four steps is recorded."""
+
+    def success(self):
+        return self.good and self.data.time >= 0.2 - 1e-9
+
+
+class _GripperPatternExpert:
+    """Seeds in RETRY_SEEDS open-close-open-close (two closes); every other seed opens then closes once."""
+
+    RETRY_SEEDS = frozenset({9402, 9406})
+
+    def __init__(self):
+        self._step = 0
+
+    def reset(self):
+        self._step = 0
+
+    def __call__(self, obs):
+        seed = round(obs["joint_pos"][0])
+        pattern = [1, 0, 1, 0] if seed in self.RETRY_SEEDS else [1, 0, 0, 0]
+        action = np.zeros(6)
+        action[5] = pattern[min(self._step, 3)]
+        action[0] = seed
+        self._step += 1
+        return action
+
+
+class _SeedEnv(_LateSuccessEnv):
+    def reset(self, seed, tray=None):
+        obs = super().reset(seed, tray)
+        obs["joint_pos"] = np.full(6, float(seed))
+        return obs
+
+
+def _first_try_run(tmp_path, seeds, per_tray=1):
+    return main(["--per-tray", str(per_tray), "--runs-dir", str(tmp_path), "--first-try"], seeds=seeds,
+                env_factory=_SeedEnv, expert_factory=_GripperPatternExpert, max_steps=4)
+
+
+def test_first_try_drops_retry_episodes_and_counts_them(tmp_path):
+    # even seeds succeed; 9402 and 9406 are retries and must be dropped, odd seeds fail
+    assert _first_try_run(tmp_path, range(9400, 9412)) == 0
+    (folder,) = tmp_path.iterdir()
+    result = json.loads((folder / "run.json").read_text())
+    assert result["seeds"] == [9400, 9404, 9408]
+    assert result["first_try"] is True
+    assert (result["tried"], result["kept"], result["dropped_failed"], result["dropped_retry"]) == (9, 3, 4, 2)
+    assert result["tried"] == result["kept"] + result["dropped_failed"] + result["dropped_retry"]
+
+
+def test_without_first_try_flag_retries_are_kept(tmp_path):
+    assert main(["--per-tray", "1", "--runs-dir", str(tmp_path)], seeds=range(9400, 9412),
+                env_factory=_SeedEnv, expert_factory=_GripperPatternExpert, max_steps=4) == 0
+    (folder,) = tmp_path.iterdir()
+    result = json.loads((folder / "run.json").read_text())
+    assert result["seeds"] == [9400, 9402, 9404] and result["first_try"] is False
+
+
+def test_first_try_exhaustion_writes_counts_and_fails(tmp_path, capsys):
+    assert _first_try_run(tmp_path, (9402, 9406, 9400, 9401)) == 1
+    out = capsys.readouterr().out
+    assert out.count("FAIL") == 1 and "tried 4" in out and "kept 1" in out
+    (folder,) = tmp_path.iterdir()
+    result = json.loads((folder / "run.json").read_text())
+    assert result["passed"] is False
+    assert (result["tried"], result["kept"], result["dropped_failed"], result["dropped_retry"]) == (4, 1, 1, 2)
+    assert not (folder / "dataset").exists()
+
+
+def _short_last_tray_run(tmp_path, monkeypatch, min_total, min_per_tray):
+    monkeypatch.setattr(sort_demos, "FIRST_TRY_MIN_TOTAL", min_total)
+    monkeypatch.setattr(sort_demos, "FIRST_TRY_MIN_PER_TRAY", min_per_tray)
+    # even seeds succeed: left gets 9400 and 9404, middle 9408 and 9410, right only 9412 before the seeds run out
+    return _first_try_run(tmp_path, (9400, 9404, 9408, 9410, 9412), per_tray=2)
+
+
+def test_first_try_exhaustion_above_the_floors_still_writes_the_dataset(tmp_path, monkeypatch):
+    assert _short_last_tray_run(tmp_path, monkeypatch, 5, 1) == 0
+    (folder,) = tmp_path.iterdir()
+    result = json.loads((folder / "run.json").read_text())
+    assert result["passed"] is True and result["exhausted"] is True
+    assert result["kept_per_tray"] == {"left": 2, "middle": 2, "right": 1}
+    assert result["seeds"] == [9400, 9404, 9408, 9410, 9412]
+    assert len(read_dataset(folder / "dataset").episodes) == 5 and (folder / "tasks.json").is_file()
+
+
+@pytest.mark.parametrize(("min_total", "min_per_tray"), [(6, 1), (5, 2)])
+def test_first_try_exhaustion_below_a_floor_fails_and_writes_only_the_counts(tmp_path, monkeypatch, capsys,
+                                                                             min_total, min_per_tray):
+    assert _short_last_tray_run(tmp_path, monkeypatch, min_total, min_per_tray) == 1
+    assert capsys.readouterr().out.count("FAIL") == 1
+    (folder,) = tmp_path.iterdir()
+    result = json.loads((folder / "run.json").read_text())
+    assert result["passed"] is False and result["kept_per_tray"] == {"left": 2, "middle": 2, "right": 1}
+    assert not (folder / "dataset").exists()
+
+
+def test_success_run_json_reports_kept_per_tray(tmp_path):
+    assert _first_try_run(tmp_path, range(9400, 9412)) == 0
+    (folder,) = tmp_path.iterdir()
+    result = json.loads((folder / "run.json").read_text())
+    assert result["kept_per_tray"] == {"left": 1, "middle": 1, "right": 1} and result["exhausted"] is False
+
+
+def test_close_events_matches_demo_retries_script():
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("demo_retries", Path(__file__).parents[1] / "scripts" / "demo_retries.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for pattern in ([1, 0, 1, 0], [1, 0, 0, 0], [1, 1, 1], [0, 0], [0, 1, 0, 1, 0]):
+        assert sort_demos.close_events(pattern) == module.close_events(pattern), pattern
+
+
+def test_lownoise_block_selected_by_name_and_rejects_foreign_seeds(tmp_path, capsys):
+    assert main(["--per-tray", "1", "--runs-dir", str(tmp_path), "--seeds", "lownoise"], seeds=(9400,),
+                env_factory=FakeEnv, expert_factory=FakeExpert) == 1
+    err = capsys.readouterr().err
+    assert err.splitlines() == ["FAIL: demonstrations are recorded only on LOWNOISE_SORT_DEMO_SEEDS"]
+    assert main(["--per-tray", "1", "--runs-dir", str(tmp_path), "--seeds", "lownoise"],
+                seeds=range(5600, 5610), env_factory=FakeEnv, expert_factory=FakeExpert, max_steps=2) == 0
+    (folder,) = tmp_path.iterdir()
+    assert json.loads((folder / "run.json").read_text())["seed_block"] == "LOWNOISE_SORT_DEMO_SEEDS"
+
+
+
+class _ThreeValuedGripperExpert(_GripperPatternExpert):
+    def __call__(self, obs):
+        action = super().__call__(obs)
+        action[5] = [1, 0.5, 0, 1][min(self._step - 1, 3)]
+        return action
+
+
+def test_first_try_fails_with_one_line_on_a_three_valued_gripper_target(tmp_path, capsys):
+    code = main(["--per-tray", "1", "--runs-dir", str(tmp_path), "--first-try"], seeds=range(9400, 9412),
+                env_factory=_SeedEnv, expert_factory=_ThreeValuedGripperExpert, max_steps=4)
+    assert code == 1
+    output = capsys.readouterr()
+    assert output.err == ""
+    (line,) = output.out.splitlines()
+    assert line.startswith("FAIL: seed 9400: the gripper target has 3 different values")
+    assert not any(tmp_path.iterdir())
+
+
+def test_close_events_rejects_more_than_two_values():
+    with pytest.raises(ValueError, match="3 different values"):
+        sort_demos.close_events([1, 0.5, 0, 1])

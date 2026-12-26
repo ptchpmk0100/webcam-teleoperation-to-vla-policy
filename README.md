@@ -41,17 +41,30 @@ More detail: [Architecture](docs/ARCHITECTURE.md), [Data card](docs/DATASET.md).
 
 ## Results
 
-All scores are the number of successes out of 100 development seeds, one training seed per point, policy running alone. Nothing here is a held-out score.
+Unless a line says otherwise, scores are the number of successes out of 100 development seeds, one training seed per point, policy running alone. Nothing here is a held-out score.
 
-**Sorting a cube into a named tray** (three trays, ACT from two cameras, one model per tray, trained on 100 noisy scripted demos per tray):
+**Sorting a cube into a named tray** (three trays, ACT from two cameras, 100 noisy scripted demos per tray). The best result is one model trained on all three trays together:
 
-| Tray | Score |
+| Tray | One model for all trays | Same model, scored again | One model per tray |
+|---|---|---|---|
+| left | **63** | 70 | 36 |
+| middle | **72** | 77 | 49 |
+| right | **66** | 66 | 55 (61 with webcam demos added) |
+
+The target of 80 is not reached on any tray. Do-nothing and random policies score 0/100. By the rule written before the run (15 points or more counts as a difference), the shared model is better on left and middle, not on right. It saw 300 demos against 100, so the gain may come from more data rather than from sharing one model.
+
+Three attempts to beat it did not. They were compared on 300 tuning seeds (100 per tray, a different set from the table), as the mean of two scorings of each run's chosen checkpoint:
+
+| Run | Tuning seeds, out of 300 |
 |---|---|
-| right | 61 (with webcam demos added), 55 (without) |
-| left | 36 |
-| middle | 49 |
+| ACT, one model for all trays (the table above) | 201 |
+| VQ-BeT, front camera only | 168.5 |
+| ACT, less noise and only demos that grasped at the first try | 86 |
+| ACT, only the demos that grasped at the first try (194 of 300) | 52.5 |
 
-Do-nothing and random policies score 0/100. In every failed episode the hand reached the cube; most failures stop at "cube grasped but never lifted" (20 of 35 on the right tray, 37 of 69 on the left). The webcam demos are not shown to help: 6 points apart is within what a repeat scoring run changes.
+Each run changed several things at once, so no cause is claimed. Letting the policy look again more often than every 100 actions did not help either (73 to 162 of 300, against 197 and 205 at the default).
+
+For the one-model-per-tray runs: in every failed episode the hand reached the cube; most failures stop at "cube grasped but never lifted" (20 of 35 on the right tray, 37 of 69 on the left). The webcam demos are not shown to help: 6 points apart is within what a repeat scoring run changes.
 
 **Lift and place, ACT from the camera** (one model per task, 20,000 training steps), by number of training demos:
 
@@ -66,6 +79,8 @@ Lift demos are human webcam demos with the grasp assist; place demos are scripte
 
 **SmolVLA (a vision-language-action model) does not work yet.** LoRA fine-tuning, 100 demos per task, 2,000 steps: lift 1/100, place 0/100. Training only the action expert does better in a trial score, lift 28/100 and place 4/100, still low. On its own training frames its action error is 0.97 (lift) and 0.90 (place) of the error from holding still, against 0.34 and 0.13 for ACT. Too little training is the leading explanation, not a proven one.
 
+On sorting, SmolVLA also fails a simpler test: trained on six demos and started from those same six positions, it sorts 0 of 6. Training its action expert in full precision (fp32) instead of bf16 let all of its weights move (44% had stayed frozen by rounding) but still gave 0 of 6; that run used batch 6 instead of 8 to fit the GPU. Re-planning every 25, 10 or 5 actions instead of 50 also gave 0 of 6. Its predictions on those training frames are accurate (error 0.14 to 0.16 of holding still), so the failure appears when it runs in the loop. The cause is not known.
+
 **Reference points.** The scripted expert, which reads simulator state, scores 100/100 on lift and place. An earlier state-policy version of this work scores 100/100 on held-out cube positions in three of three seeds and runs in C++ with ONNX Runtime with the same outcome as Python: [webcam-teleop-imitation](https://github.com/ptchpmk0100/webcam-teleop-imitation).
 
 ## In development
@@ -74,10 +89,10 @@ The work is still moving. Where each part stands today:
 
 | Direction | Status |
 |---|---|
-| **SmolVLA** | Lift 1/100 and place 0/100 with LoRA; lift 28/100 and place 4/100 training only the action expert. Next: more training steps and a check of why its action error stays high. |
-| **Other policy types** | ACT is the main policy. Diffusion Policy has only been smoke-tested for cost on a free T4 (5.24 GB, 1.2 s per step, no score yet). Scoring it on the same seeds is the next comparison. |
-| **ACT on sorting** | 36 to 61 out of 100 per tray against a target of 80. Work goes into the failure "cube grasped but never lifted". |
-| **Held-out scores** | Everything above is on development seeds. A held-out score comes once a configuration is final. |
+| **SmolVLA** | Lift 1/100 and place 0/100 with LoRA; lift 28/100 and place 4/100 training only the action expert. Sorting: 0 of 6 even on its own training demos, also with an fp32 action expert. Next: find why accurate single predictions fail in the closed loop. |
+| **Other policy types** | ACT is the main policy. VQ-BeT on sorting scores 168.5 of 300 on the tuning seeds against 201 for ACT. Diffusion Policy has only been smoke-tested for cost on a free T4 (5.24 GB, 1.2 s per step, no score yet). Scoring it on the same seeds is the next comparison. |
+| **ACT on sorting** | One model for all three trays: 63, 72 and 66 out of 100 (left, middle, right) against a target of 80. Work goes into the failure "cube grasped but never lifted". |
+| **Held-out scores** | Everything above is on development, tuning or training seeds. A held-out score comes once a configuration is final. |
 | **Real robot** | Not started. Simulation only. |
 
 ## Demo videos
