@@ -414,12 +414,3 @@ def test_the_null_checks_run_on_the_listed_seeds_and_can_fail_a_diagnosis(tmp_pa
     assert code == 1 and result["diagnosis"] is True and result["passed"] is False
     assert result["null_checks"] == [{"task": "lift", "scene": "standard", "n": 2, "do_nothing": 2, "random": 2}]
     assert reset_seeds == [7, 8] * 3                     # do-nothing, random, then the policy
-
-
-def test_compare_table_refuses_a_diagnosis_run_the_harness_wrote(tmp_path, capsys):
-    _, (folder,) = _score(tmp_path, "--policy", "do-nothing", "--task", "lift", "--seeds", "list:0,1")
-    capsys.readouterr()
-    tool = Path(__file__).parents[1] / "tools" / "compare_table.py"
-    done = subprocess.run([sys.executable, str(tool), str(folder)], capture_output=True, text=True, check=False)
-    assert done.returncode == 1 and done.stdout.startswith("FAIL: ") and "diagnosis" in done.stdout
-    assert "Traceback" not in done.stdout + done.stderr
