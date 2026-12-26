@@ -1,0 +1,57 @@
+# Runs every test that is not marked slow on each pull request. GitHub's runners have no GPU, so MuJoCo draws the camera
+# images on the processor at a few frames per second. The files in CAMERA_TESTS score whole episodes through the camera
+# and take much longer than the rest, so they run in a job of their own. Together the two jobs cover `-m 'not slow'`.
+name: tests
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CAMERA_TESTS: tests/test_estimator_scores.py tests/test_estimator_ablation.py
+  MUJOCO_GL: egl
+  # One thread per test process: pytest already runs one process per core.
+  OMP_NUM_THREADS: 1
+  LP_NUM_THREADS: 1
+  # test_sort_demos pins exact bytes recorded with OpenBLAS's AVX2 code; its AVX-512 code rounds differently.
+  OPENBLAS_CORETYPE: Haswell
+
+jobs:
+  test:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, camera scoring tests]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: System tools (offscreen rendering, video, PDF)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libgles2 libglib2.0-0 ffmpeg poppler-utils
+      - name: Python environment, as locked in uv.lock
+        run: |
+          uv sync --locked
+          uv pip install pytest-xdist==3.9.0
+      - name: Robot model, hand model and ONNX Runtime
+        run: ./scripts/fetch_assets.sh
+        working-directory: vendor/teleop-il
+      - name: Tests
+        if: matrix.part == 'tests'
+        run: uv run --no-sync pytest -m 'not slow' -n 4 -rs --durations=15 --ignore=${CAMERA_TESTS// / --ignore=}
+      - name: Camera scoring tests
+        if: matrix.part == 'camera scoring tests'
+        run: uv run --no-sync pytest -m 'not slow' -n 4 -rs --durations=15 $CAMERA_TESTS
