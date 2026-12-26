@@ -16,12 +16,14 @@ from rll.seeds import (
     SORT_DEV_SEEDS,
     SORT_HELD_OUT_SEEDS,
     SORT_TUNE_SEEDS,
+    VIDEO_SORT_SEEDS,
 )
 from rll.sort_expert import SortExpert
 from rll.sort_scene import CUBE_HALF, TRAYS, SortEnv, sentence_for
 
 FAKE = Path(__file__).parent / "fake_policy_server.py"
-FEW = {"dev": SORT_DEV_SEEDS[:2], "tune": SORT_TUNE_SEEDS[:2], "held-out": SORT_HELD_OUT_SEEDS[:2]}
+FEW = {"dev": SORT_DEV_SEEDS[:2], "tune": SORT_TUNE_SEEDS[:2], "held-out": SORT_HELD_OUT_SEEDS[:2],
+       "video": VIDEO_SORT_SEEDS[:2]}
 
 
 def _place_cube(env, xy, z):
@@ -43,7 +45,7 @@ def _result(folder):
 
 def test_the_seed_blocks_are_the_sorting_blocks():
     assert s.SEED_BLOCKS == {"dev": tuple(range(60_000, 60_100)), "tune": tuple(range(9_900, 10_000)),
-                             "held-out": tuple(range(70_000, 70_100))}
+                             "held-out": tuple(range(70_000, 70_100)), "video": tuple(range(80_000, 80_020))}
 
 
 def test_the_tray_the_cube_is_in_is_read_from_the_simulator_state():
@@ -266,9 +268,11 @@ def test_produced_trace_is_accepted_by_phase_tally(trace_run, tmp_path):
         assert [row["step"] for row in rows] == list(range(2 if episode["success"] else 3))
         assert rows[0] == {"step": 0, "ee_cube": pytest.approx(0.02),
                            "bottom": pytest.approx(0.1 - CUBE_HALF * np.sqrt(2)),
-                           "grasp": False, "in_tray": False}
+                           "grasp": False, "in_tray": False,
+                           "gripper_cmd": 2.0, "gripper_pos": 2.0}
         assert rows[1] == {"step": 1, "ee_cube": pytest.approx(0.02),
-                           "bottom": pytest.approx(tray.floor_top), "grasp": True, "in_tray": True}
+                           "bottom": pytest.approx(tray.floor_top), "grasp": True, "in_tray": True,
+                           "gripper_cmd": 2.0, "gripper_pos": 2.0}
         if not episode["success"]:
             assert rows[2] == {**rows[1], "step": 2, "grasp": False}
 
@@ -456,3 +460,122 @@ def test_a_checkpoint_fed_both_cameras_is_scored_and_the_check_requires_it(tmp_p
     for broken in (None, {"observation.images.front": "front"}, ["front", "wrist"]):
         path.write_text(json.dumps({**data, "camera_map": broken}))
         assert s.main(["check", str(path)], seed_blocks=FEW, max_steps=5) == 1
+
+
+def test_one_camera_flag_scores_a_front_only_checkpoint_and_the_check_requires_that_map(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, "server_command", lambda *a: [sys.executable, str(FAKE), "--cameras", "front"])
+    (tmp_path / "ckpt").mkdir()
+    code, (folder,) = _run(tmp_path / "runs", "--policy", f"lerobot:{tmp_path / 'ckpt'}", "--tray", "left",
+                           "--one-camera", "front")
+    data, path = _result(folder), folder / "result.json"
+    assert code == 0 and data["one_camera"] == "front" and data["camera_map"] == {"observation.images.front": "front"}
+    assert s.main(["check", str(path)], seed_blocks=FEW, max_steps=5) == 0
+    both = {"observation.images.front": "front", "observation.images.wrist": "wrist"}
+    for broken in (None, both, {"observation.images.wrist": "wrist"}, ["front"]):
+        path.write_text(json.dumps({**data, "camera_map": broken}))
+        assert s.main(["check", str(path)], seed_blocks=FEW, max_steps=5) == 1
+    path.write_text(json.dumps({**data, "one_camera": "wrist"}))
+    assert s.main(["check", str(path)], seed_blocks=FEW, max_steps=5) == 1
+
+
+@pytest.mark.parametrize("fed", ["front,wrist", "wrist", None])
+def test_one_camera_flag_refuses_a_checkpoint_fed_anything_but_that_camera(tmp_path, capsys, monkeypatch, fed):
+    command = [sys.executable, str(FAKE), *(["--cameras", fed] if fed else [])]
+    monkeypatch.setattr(s, "server_command", lambda *a: command)
+    (tmp_path / "ckpt").mkdir()
+    code, folders = _run(tmp_path / "runs", "--policy", f"lerobot:{tmp_path / 'ckpt'}", "--tray", "left",
+                         "--one-camera", "front")
+    assert code == 1 and folders == [] and "must be fed only the camera front" in capsys.readouterr().out
+
+
+def test_without_the_flag_a_front_only_checkpoint_is_still_refused_and_the_flag_is_not_stored(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(s, "server_command", lambda *a: [sys.executable, str(FAKE), "--cameras", "front"])
+    (tmp_path / "ckpt").mkdir()
+    code, folders = _run(tmp_path / "runs", "--policy", f"lerobot:{tmp_path / 'ckpt'}", "--tray", "left")
+    assert code == 1 and folders == [] and "must be fed the cameras" in capsys.readouterr().out
+
+
+def test_a_two_camera_result_stores_no_one_camera_and_a_malformed_one_camera_value_fails_the_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(s, "server_command", lambda *a: [sys.executable, str(FAKE), "--cameras", "front,wrist"])
+    (tmp_path / "ckpt").mkdir()
+    code, (folder,) = _run(tmp_path / "runs", "--policy", f"lerobot:{tmp_path / 'ckpt'}", "--tray", "left")
+    data, path = _result(folder), folder / "result.json"
+    assert code == 0 and data["one_camera"] is None
+    for bad in ("", ["front"], 7):
+        path.write_text(json.dumps({**data, "one_camera": bad}))
+        assert s.main(["check", str(path)], seed_blocks=FEW, max_steps=5) == 1
+
+
+def test_the_docstrings_say_which_tools_need_both_cameras():
+    from pathlib import Path
+    assert "--one-camera" in s.__doc__
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    for name in ("blank_camera", "sort_robustness", "closed_loop_from_state", "sort_wrong_sentence"):
+        text = (scripts / f"{name}.py").read_text()
+        doc = text.split('"""')[1]
+        assert "both cameras" in doc and "--one-camera" in doc, name
+
+
+# ---- the video block: clips of seeds nobody scored or tuned on; a diagnosis, never a score -------------------------------
+
+def test_a_video_run_scores_the_whole_block_names_clips_and_is_never_a_score(tmp_path, capsys):
+    code, (folder,) = _run(tmp_path, "--policy", "do-nothing", "--seeds", "video", "--video", str(VIDEO_SORT_SEEDS[1]))
+    result = _result(folder)
+    assert code == 1 and result["passed"] is False and result["seed_block"] == "video"
+    assert result["seeds"] == list(FEW["video"]) and [t["tray"] for t in result["trays"]] == list(TRAYS)
+    assert all(t["null"]["n"] == len(FEW["video"]) for t in result["trays"])
+    assert "DIAGNOSIS" in (folder / "table.txt").read_text() and "video seeds" in capsys.readouterr().out
+    clips = json.loads((folder / "videos.json").read_text())["clips"]
+    assert {c["seed"] for c in clips} == {VIDEO_SORT_SEEDS[1]}
+
+
+def test_check_refuses_a_video_run_in_words(tmp_path, capsys):
+    _, (folder,) = _run(tmp_path, "--policy", "do-nothing", "--seeds", "video")
+    capsys.readouterr()
+    assert s.main(["check", str(folder / "result.json")], seed_blocks=FEW, max_steps=5) == 1
+    line = capsys.readouterr().out.strip()
+    assert line.startswith("FAIL: ") and "video seeds are a diagnosis" in line and "\n" not in line
+    data = _result(folder)
+    with pytest.raises(s.h.HarnessError, match="video seeds are a diagnosis"):
+        s.check_result(data, FEW, 5)
+
+
+@pytest.mark.parametrize("video", [",".join(str(x) for x in VIDEO_SORT_SEEDS[:11]), str(SORT_DEV_SEEDS[0]), "80020"])
+def test_video_seeds_are_at_most_ten_and_must_be_in_the_video_block(tmp_path, video):
+    blocks = {**FEW, "video": VIDEO_SORT_SEEDS}
+    code, folders = _run(tmp_path, "--policy", "do-nothing", "--seeds", "video", "--video", video, seed_blocks=blocks)
+    assert code != 0 and folders == []
+
+
+def test_a_video_block_run_never_reads_the_scored_blocks(tmp_path):
+    seen = []
+
+    class Spy(SortEnv):
+        def reset(self, seed, tray=None):
+            seen.append(seed)
+            return super().reset(seed, tray=tray)
+
+    _run(tmp_path, "--policy", "do-nothing", "--seeds", "video", env_factory=Spy)
+    assert set(seen) == set(FEW["video"])
+
+
+# ---- the environment variables that change what the server loads are recorded in the result ------------------------------
+
+def test_the_result_records_the_fp32_expert_variable_when_it_is_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEROBOT_FP32_EXPERT", "1")
+    _, (folder,) = _run(tmp_path, "--policy", "do-nothing")
+    result = _result(folder)
+    assert result["served_env"] == {"LEROBOT_FP32_EXPERT": "1"}
+    assert result["command"][:4] == ["env", "-u", "PYTHONPATH", "MUJOCO_GL=egl"]       # the picker matches this prefix
+
+
+def test_an_unset_variable_is_recorded_as_nothing_set(tmp_path, monkeypatch):
+    monkeypatch.delenv("LEROBOT_FP32_EXPERT", raising=False)
+    _, (folder,) = _run(tmp_path, "--policy", "do-nothing")
+    assert _result(folder)["served_env"] == {}
+
+
+def test_a_result_with_the_variable_still_passes_check(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEROBOT_FP32_EXPERT", "1")
+    code, (folder,) = _run(tmp_path, "--policy", "do-nothing")
+    assert code == 0 and s.main(["check", str(folder / "result.json")], seed_blocks=FEW, max_steps=5) == 0

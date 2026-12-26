@@ -15,6 +15,7 @@ from teleop_il.dataset import _ARRAYS, MANIFEST, DatasetWriter, Episode, _check_
 
 from rll.run_folder import new_run_folder
 from rll.seeds import (
+    LOWNOISE_SORT_DEMO_SEEDS,
     NOISY_SORT_DEMO_SEEDS,
     NOISY_SORT_DEMO_SPARE_SEEDS,
     SORT_DEMO_SEEDS,
@@ -22,6 +23,11 @@ from rll.seeds import (
 from rll.sort_expert import SortExpert, action_noise
 from rll.sort_scene import EPISODE_STEPS, TRAYS, SortEnv, sentence_for
 from rll.task_sentences import FORMAT_VERSION, check
+
+# Run I floors (fixed 2026-12-15, before the recording): with --first-try, a recording that runs out of seeds is still written
+# if it kept at least this many in total and at least this many on every tray; below either floor it is a FAIL.
+FIRST_TRY_MIN_TOTAL = 240
+FIRST_TRY_MIN_PER_TRAY = 80
 
 
 def _sha256(path: Path) -> str:
@@ -48,6 +54,29 @@ class _SortDatasetWriter(DatasetWriter):
             np.savez_compressed(stream, **arrays, **meta, **state, executed_targets=episode.executed_targets)
         self._entries.append({"file": path.name, **meta, "steps": episode.steps, "sha256": _sha256(path)})
         return path
+
+
+def close_events(gripper) -> int:
+    """Open-to-closed transitions of the two-valued gripper target (the count of scripts/demo_retries.py)."""
+    series = np.asarray(gripper, float)
+    values = np.unique(series)
+    if len(values) > 2 or not np.all(np.isfinite(values)):
+        raise ValueError(f"the gripper target has {len(values)} different values, expected at most 2")
+    if len(values) < 2:
+        return 0
+    open_value, closed_value = values.max(), values.min()
+    return int(np.sum((series[:-1] == open_value) & (series[1:] == closed_value)))
+
+
+def _close_count(episode) -> int:
+    try:
+        return close_events(episode.joint_targets[:, 5])
+    except ValueError as error:
+        raise _MalformedEpisode(f"seed {episode.seed}: {error}") from None
+
+
+class _MalformedEpisode(Exception):
+    pass
 
 
 def _record(env, expert, seed: int, tray: str, max_steps: int, noise_mm: float = 0) -> _SortEpisode:
@@ -89,8 +118,10 @@ def main(argv=None, *, seeds=None, env_factory=SortEnv, expert_factory=None,
     parser = _ArgumentParser(prog="rll.sort_demos", description=__doc__)
     parser.add_argument("--per-tray", type=int, required=True)
     parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
-    parser.add_argument("--seeds", choices=("default", "noisy"), default="default")
+    parser.add_argument("--seeds", choices=("default", "noisy", "lownoise"), default="default")
     parser.add_argument("--noise-mm", type=float, default=0, help="Cartesian Gaussian standard deviation, in mm")
+    parser.add_argument("--first-try", action="store_true",
+                        help="keep only episodes with fewer than two gripper closes; write tried/kept/dropped counts")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--open-loop", action="store_true", help="use the legacy IK warm start")
     mode.add_argument("--closed-loop", action="store_true",
@@ -102,9 +133,11 @@ def main(argv=None, *, seeds=None, env_factory=SortEnv, expert_factory=None,
             parser.error("--per-tray must be positive")
         if not math.isfinite(args.noise_mm) or args.noise_mm < 0:
             parser.error("--noise-mm must be finite and nonnegative")
-        block, block_name = ((NOISY_SORT_DEMO_SEEDS + NOISY_SORT_DEMO_SPARE_SEEDS, "NOISY_SORT_DEMO_SEEDS")
-                             if args.seeds == "noisy"
-                             else (SORT_DEMO_SEEDS, "SORT_DEMO_SEEDS"))
+        block, block_name = {
+            "noisy": (NOISY_SORT_DEMO_SEEDS + NOISY_SORT_DEMO_SPARE_SEEDS, "NOISY_SORT_DEMO_SEEDS"),
+            "lownoise": (LOWNOISE_SORT_DEMO_SEEDS, "LOWNOISE_SORT_DEMO_SEEDS"),
+            "default": (SORT_DEMO_SEEDS, "SORT_DEMO_SEEDS"),
+        }[args.seeds]
         seeds = block if seeds is None else tuple(seeds)
         if not set(seeds) <= set(block):
             parser.error(f"demonstrations are recorded only on {block_name}")
@@ -119,18 +152,48 @@ def main(argv=None, *, seeds=None, env_factory=SortEnv, expert_factory=None,
               if expert_factory is None else expert_factory())
     accepted: list[tuple[str, _SortEpisode, float]] = []
     seed_iter = iter(seeds)
+    counts = {"tried": 0, "dropped_failed": 0, "dropped_retry": 0}
+    kept_per_tray = {name: 0 for name in TRAYS}
+    exhausted = False
     for tray in TRAYS:
-        while sum(recorded_tray == tray for recorded_tray, _, _ in accepted) < args.per_tray:
+        while kept_per_tray[tray] < args.per_tray and not exhausted:
             try:
                 seed = next(seed_iter)
             except StopIteration:
-                print(f"FAIL: {block_name} ran out before {args.per_tray} successful episodes per tray")
-                return 1
+                exhausted = True
+                break
             episode_started = time.time()
             episode = _record(env, expert, seed, tray, max_steps, args.noise_mm)
             elapsed = time.time() - episode_started
-            if episode.success:
+            counts["tried"] += 1
+            try:
+                retry = args.first_try and episode.success and _close_count(episode) >= 2
+            except _MalformedEpisode as error:
+                print(f"FAIL: {error}")
+                return 1
+            if not episode.success:
+                counts["dropped_failed"] += 1
+            elif retry:
+                counts["dropped_retry"] += 1
+            else:
                 accepted.append((tray, episode, elapsed))
+                kept_per_tray[tray] += 1
+
+    if exhausted:
+        kept = len(accepted)
+        floors_met = args.first_try and kept >= FIRST_TRY_MIN_TOTAL and min(kept_per_tray.values()) >= FIRST_TRY_MIN_PER_TRAY
+        if not floors_met:
+            message = f"FAIL: {block_name} ran out before {args.per_tray} successful episodes per tray"
+            if args.first_try:
+                message += (f" (tried {counts['tried']}, kept {kept}, dropped {counts['dropped_failed']} failed "
+                            f"and {counts['dropped_retry']} retry)")
+                exhausted_folder = new_run_folder(args.runs_dir, "sort-demos")
+                (exhausted_folder / "run.json").write_text(json.dumps(
+                    {"command": ["rll.sort_demos", *argv], "seed_block": block_name, "first_try": True,
+                     "noise_mm": args.noise_mm, "per_tray": args.per_tray, "kept": kept, **counts,
+                     "kept_per_tray": kept_per_tray, "exhausted": True, "passed": False}, indent=2) + "\n")
+            print(message)
+            return 1
 
     folder = new_run_folder(args.runs_dir, "sort-demos")
     dataset_path = folder / "dataset"
@@ -157,6 +220,8 @@ def main(argv=None, *, seeds=None, env_factory=SortEnv, expert_factory=None,
         {"command": ["env", "-u", "PYTHONPATH", "MUJOCO_GL=egl", "uv", "run", "python", "-m",
                      "rll.sort_demos", *argv], "per_tray": args.per_tray, "n": len(written),
          "seed_block": block_name, "noise_mm": args.noise_mm, "closed_loop": closed_loop,
+         "first_try": args.first_try, "kept": len(written), **counts,
+         "kept_per_tray": kept_per_tray, "exhausted": exhausted,
          "seeds": [episode.seed for _, episode, _, _ in written], "episode_seconds": seconds,
          "seconds": time.time() - started, "passed": code == 0}, indent=2) + "\n")
     if code == 0:
