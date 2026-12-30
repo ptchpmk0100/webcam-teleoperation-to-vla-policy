@@ -30,7 +30,7 @@ from rll.takeover import (
 )
 
 TRAINING_SEEDS = tuple(range(5))
-CHANGE_BAR = 20.0                            # points
+CHANGE_BAR = 15.0                            # points
 T_975_DF16 = 2.1199                          # 4 conditions x (5 - 1) runs
 RESAMPLES = 10_000
 STEP_SECONDS = 0.05

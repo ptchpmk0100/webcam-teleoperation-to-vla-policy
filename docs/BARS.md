@@ -564,3 +564,6 @@ The operator found the top view almost the same as the main view and the side vi
 
 ## Amendment 2026-12-30 (23:25 CET), still before the four sets of the second reading: two finger-side views
 The operator found the wrist view hard to read. The two small views now follow the gripper, one from the side of the still finger and one from the side of the opening finger. This replaces the views of the amendment before; the four sets and everything later use these. Only the operator's window changes.
+
+## Amendment 2026-12-30 (23:21 CET), before any counted attempt: the main bar is 15 points
+The operator chose to lower the change of the gap that the main bar asks for from 20 points to 15, in either direction. Both 95% intervals must still exclude zero. Reason: in a simulation on made-up data, a true change of 20 points passed the old bar only about half the time. This replaces "20 points" in the main bar above, also in its "Not met" wording.
