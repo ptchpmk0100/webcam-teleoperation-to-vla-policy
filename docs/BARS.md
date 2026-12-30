@@ -533,3 +533,10 @@ The SO-101 has one still and one moving finger, and the operator reported the st
 
 ## Amendment 2026-12-30 (14:25 CET), before any counted attempt: no pinch, camera back to 1280x960
 After a third practice run (5 sorted of 6 finished attempts; not data) the operator asked to drop the pinch: the gripper opened when the hand left the picture or the fingers moved slightly. Only G works the gripper. The camera is asked for 1280x960 again: asked for 1920x1080 it delivered 1280x720, which is less tall.
+
+## Amendment 2026-12-30 (14:40 CET), after the first reading of gate 2 and before the second
+First reading, both sets by one operator: 0 ms 9 of 10 sorted, median 19.8 s (`runs/20261230T132505Z-delay-pilot`); 400 ms 7 of 10, median 19.5 s (`runs/20261230T133127Z-delay-pilot`). Gate 2 not met (2 fewer, needed 3; time not longer). Gate 1 met.
+The operator chose to read gate 2 once more, with more attempts, because 10 per set cannot tell 9 from 7 and 400 ms was recorded second. Fixed now:
+- Four sets of 10 `demos` attempts in the order 400, 0, 400, 0 ms (`pilot --recheck 1..4`), each on pilot seeds no other pilot cell uses.
+- Gate 2 is judged on these 40 alone: at 400 ms the median time of sorted attempts at least 25% longer, or at least 6 fewer sorted out of 20.
+- Both readings are reported. There is no third reading. If it fails, the main recording does not start at 400 ms, and any change of delay or task is a new entry here.

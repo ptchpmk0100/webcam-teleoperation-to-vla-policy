@@ -484,3 +484,22 @@ def test_pilot_gates_follow_the_written_bars():
     assert gates(one_lost, 71) == [True, True, False, False]
     assert gates({**good, "demos-0": _pilot([("sorted", 200)] * 3 + [("time limit", 800)] * 7)})[0] is False
     assert gates({**good, "demos-400": _pilot([("time limit", 800)] * 10)}, 30)[1]   # no success at all is "fewer", not an error
+
+
+def test_the_second_reading_of_gate_two_replaces_the_first_and_needs_all_four_sets():
+    cells = {"demos-0": _pilot([("sorted", 200)] * 9 + [("time limit", 800)]),
+             "demos-400": _pilot([("sorted", 200)] * 7 + [("time limit", 800)] * 3),
+             "takeovers-0": _pilot([("policy alone", 200)] * 5 + [("sorted", 300)] * 5)}
+    assert [ok for ok, _ in takeover_report.pilot_gates(cells, 55, 100)] == [True, False, True, True]
+    for number, delay in enumerate(takeover.RECHECK_DELAYS, start=1):
+        won = 7 if delay else 10
+        cells[f"recheck-{number}"] = _pilot([("sorted", 200)] * won + [("time limit", 800)] * (10 - won))
+    assert [ok for ok, _ in takeover_report.pilot_gates(cells, 55, 100)] == [True, True, True, True]
+
+
+def test_a_recheck_set_takes_only_its_own_delay(tmp_path, capsys):
+    argv = ["pilot", "--method", "demos", "--delay-ms", "0", "--recheck", "1", "--runs-dir", str(tmp_path)]
+    assert takeover.main(argv) == 1
+    assert "set 1 is 10 attempts with --method demos --delay-ms 400" in capsys.readouterr().err
+    used = {takeover.CONDITIONS.index(Condition(m, d)) for m, d in (("demos", 0), ("demos", 400), ("takeovers", 0))}
+    assert not set(takeover.RECHECK_CELLS) & (used | {9})

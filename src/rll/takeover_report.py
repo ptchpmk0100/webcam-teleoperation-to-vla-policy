@@ -24,6 +24,7 @@ from rll.takeover import (
     CONDITIONS,
     MAX_STEPS,
     PILOT_ATTEMPTS,
+    RECHECK_DELAYS,
     TRAY,
     Condition,
 )
@@ -50,20 +51,34 @@ def _pilot_cells(folders) -> dict[str, dict]:
             bad = data["block"] is not None or data["source"] != "human" or not data["complete"] or len(attempts) != PILOT_ATTEMPTS
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise ReportError(f"{folder}: {type(error).__name__}: {error}") from error
+        number = data.get("recheck")
+        if number is not None:
+            if number not in range(1, len(RECHECK_DELAYS) + 1) or name != f"demos-{RECHECK_DELAYS[number - 1]}":
+                bad = True
+            name = f"recheck-{number}"
         if bad or name in cells:
             raise ReportError(f"{folder}: a pilot cell is one complete webcam recording of {PILOT_ATTEMPTS} pilot attempts, once per condition")
         cells[name] = data
     missing = [n for n in ("demos-0", "demos-400", "takeovers-0") if n not in cells]
     if missing:
         raise ReportError(f"no pilot recording of {', '.join(missing)}")
+    sets = [f"recheck-{n}" for n in range(1, len(RECHECK_DELAYS) + 1)]
+    if any(n in cells for n in sets) and not all(n in cells for n in sets):
+        raise ReportError(f"the second reading of gate 2 needs all of {', '.join(sets)}")
     return cells
 
 
 def pilot_gates(cells: dict[str, dict], start_successes: int, start_n: int) -> list[tuple[bool, str]]:
-    def sorted_seconds(name):
-        return [a["steps"] * STEP_SECONDS for a in cells[name]["attempts"] if a["outcome"] == "sorted"]
+    def sorted_seconds(*names):
+        return [a["steps"] * STEP_SECONDS for name in names for a in cells[name]["attempts"] if a["outcome"] == "sorted"]
 
     direct, late = sorted_seconds("demos-0"), sorted_seconds("demos-400")
+    first = direct
+    lost_needed, label = 3, "400 ms against 0 ms"
+    if "recheck-1" in cells:                                     # the second reading replaces the first for gate 2 only
+        by_delay = {d: [f"recheck-{n}" for n, x in enumerate(RECHECK_DELAYS, start=1) if x == d] for d in (0, 400)}
+        direct, late = sorted_seconds(*by_delay[0]), sorted_seconds(*by_delay[400])
+        lost_needed, label = 6, "400 ms against 0 ms, second reading of 20 attempts each"
     slower = float(np.median(late) / np.median(direct) - 1) if direct and late else math.nan
     fewer = len(direct) - len(late)
     runs = cells["takeovers-0"]["attempts"]
@@ -72,8 +87,9 @@ def pilot_gates(cells: dict[str, dict], start_successes: int, start_n: int) -> l
     failing = len(runs) - alone
     score = 100 * start_successes / start_n
     return [
-        (len(direct) >= 4, f"webcam sorting at 0 ms: {len(direct)} of 10 (at least 4)"),
-        (slower >= 0.25 or fewer >= 3, f"400 ms against 0 ms: median time {100 * slower:+.0f}% (at least +25%), {fewer} fewer sorted (or at least 3)"),
+        (len(first) >= 4, f"webcam sorting at 0 ms: {len(first)} of 10 (at least 4)"),
+        (slower >= 0.25 or fewer >= lost_needed,
+         f"{label}: median time {100 * slower:+.0f}% (at least +25%), {fewer} fewer sorted (or at least {lost_needed})"),
         (2 * rescued >= failing, (f"takeovers at 0 ms: {rescued} of {failing} runs the policy did not finish were sorted "
                                      f"(at least half); the policy finished {alone} alone")),
         (30 <= score <= 70, f"starting policy at {MAX_STEPS} steps: {start_successes}/{start_n} (30 to 70 of 100)")]

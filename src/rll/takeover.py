@@ -59,6 +59,8 @@ BLOCK_MINUTES = 20.0
 ORDER_SEED = 20261230                        # fixes the order of the blocks; chosen once, before any recording
 SEEDS_PER_ROUND = len(DELAY_OPERATOR_SEEDS) // ROUNDS
 PILOT_ATTEMPTS = 10
+RECHECK_DELAYS = (400, 0, 400, 0)             # the second reading of pilot gate 2: demos, in this order (docs/BARS.md)
+RECHECK_CELLS = (4, 5, 6, 7)                  # its pilot seed blocks, none of them used by another pilot cell
 MAX_STEPS = 800                              # 40 s for a demonstration, for the policy, and for the operator after a takeover
 RESET_SECONDS = 2.0                          # pause between attempts, counted as "resetting"
 CLOSED_BELOW = (GRIPPER_CLOSED + GRIPPER_OPEN) / 2      # a gripper target below this counts as closed
@@ -682,6 +684,8 @@ def main(argv=None) -> int:
     pilot.add_argument("--method", choices=METHODS, required=True)
     pilot.add_argument("--delay-ms", type=int, choices=ROUND_TRIPS_MS, required=True)
     pilot.add_argument("--attempts", type=int, default=PILOT_ATTEMPTS)
+    pilot.add_argument("--recheck", type=int, choices=range(1, len(RECHECK_DELAYS) + 1), default=None,
+                       help="one of the four sets of the second reading of gate 2")
     pilot.add_argument("--practice", action="store_true", help="warm-up on other seeds, not read by the pilot gates")
     try:
         args = parser.parse_args(argv)
@@ -698,7 +702,15 @@ def main(argv=None) -> int:
             cell = len(DELAY_PILOT_SEEDS) // PILOT_ATTEMPTS - 1 if args.practice else CONDITIONS.index(condition)
             seeds = DELAY_PILOT_SEEDS[cell * PILOT_ATTEMPTS:(cell + 1) * PILOT_ATTEMPTS]
             name = "delay-practice" if args.practice else "delay-pilot"
-            return _run(args, argv, condition, seeds, name, {"attempts": args.attempts}, {"block": None, "round": None})
+            record = {"block": None, "round": None}
+            if args.recheck is not None:
+                delay = RECHECK_DELAYS[args.recheck - 1]
+                if args.practice or args.attempts != PILOT_ATTEMPTS or (args.method, args.delay_ms) != ("demos", delay):
+                    raise ValueError(f"set {args.recheck} is {PILOT_ATTEMPTS} attempts with --method demos --delay-ms {delay}")
+                first = RECHECK_CELLS[args.recheck - 1] * PILOT_ATTEMPTS
+                seeds, name = DELAY_PILOT_SEEDS[first:first + PILOT_ATTEMPTS], f"delay-recheck-{args.recheck}"
+                record["recheck"] = args.recheck
+            return _run(args, argv, condition, seeds, name, {"attempts": args.attempts}, record)
         blocks = {b.number: b for b in plan()}
         if args.block not in blocks:
             raise ValueError(f"--block is 1 to {len(blocks)}")
