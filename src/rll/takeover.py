@@ -44,7 +44,7 @@ from rll.pipe_policy import PipePolicy
 from rll.run_folder import new_run_folder
 from rll.seeds import DELAY_OPERATOR_SEEDS, DELAY_PILOT_SEEDS
 from rll.sort_expert import GRASP_Z, HOVER_Z, grasp_point
-from rll.sort_scene import CAMERAS, TRAYS, SortEnv, sentence_for
+from rll.sort_scene import CAMERAS, CUBE_HALF, TRAYS, SortEnv, sentence_for
 from rll.sort_teleop import SORT_TELEOP_CONFIG, SortAssist, SortDisplay, SortTeleop
 
 TRAY = "right"
@@ -426,11 +426,12 @@ class PictureView:
     def __init__(self, model) -> None:
         self.model, self.data = model, mujoco.MjData(model)
         self._ee = np.zeros(3)
+        self.cube, self.lift = None, 0.0
 
     def show(self, seen: Picture) -> None:
         self.data.qpos[:], self.data.qvel[:] = seen.qpos, seen.qvel
         mujoco.mj_forward(self.model, self.data)
-        self._ee = seen.ee
+        self._ee, self.cube, self.lift = seen.ee, seen.cube, seen.lift
 
     def ee_position(self) -> np.ndarray:
         return self._ee.copy()
@@ -438,7 +439,11 @@ class PictureView:
 
 class TargetDisplay(SortDisplay):
     """The sorting window with a pink frame on the tray the cube belongs in. The tray's name is the scene's, not the screen's:
-    the "right" tray is at the top left of this window. Only the operator sees the frame; the policy's cameras do not."""
+    the "right" tray is at the top left of this window.
+
+    While the cube is on the table it also shows the aim: a blue post at the point to lower the hand onto, and in the bottom
+    left corner a close look from above (`aim_inset`). The gripper has one still finger, and coming down there clears the cube
+    with it. Only the operator sees these; the policy's cameras do not."""
 
     def _decorate(self, scene, assist: str) -> None:
         super()._decorate(scene, assist)
@@ -446,6 +451,45 @@ class TargetDisplay(SortDisplay):
         (x, y), (hx, hy), z = tray.center_xy, tray.half_xy, tray.wall_height + 0.002
         for dx, dy, sx, sy in ((hx, 0, 0.003, hy), (-hx, 0, 0.003, hy), (0, hy, hx, 0.003), (0, -hy, hx, 0.003)):
             self._add(scene, mujoco.mjtGeom.mjGEOM_BOX, [sx, sy, 0.002], [x + dx, y + dy, z], (1.0, 0.1, 0.8, 1.0))
+        cube = getattr(self._env, "cube", None)
+        if cube is not None and self._env.lift < 0.01:
+            aim_x, aim_y = grasp_point(cube)[:2]
+            self._add(scene, mujoco.mjtGeom.mjGEOM_BOX, [0.0015, 0.0015, HOVER_Z / 2], [aim_x, aim_y, HOVER_Z / 2],
+                      (0.1, 0.45, 1.0, 0.8))
+
+    def compose(self, camera_bgr, lines, assist: str = "off", banner: str = "") -> np.ndarray:
+        window = super().compose(camera_bgr, lines, assist=assist, banner=banner)
+        cube = getattr(self._env, "cube", None)
+        if cube is not None and self._env.lift < 0.01:
+            window[-AIM_SIZE - 4:-4, 4:4 + AIM_SIZE] = aim_inset(cube, self._env.ee_position())
+        return window
+
+
+AIM_SIZE, AIM_PIXELS_PER_M = 160, 1600          # the inset shows 5 cm to each side of the aim point
+
+
+def aim_inset(cube: np.ndarray, ee: np.ndarray) -> np.ndarray:
+    """A close look from straight above, without the arm that hides this in the 3D views: the cube, the point to lower the
+    hand onto (blue) and the hand (white, held at the edge when farther away). Up is away from the arm's base, as in the
+    main view."""
+    import cv2
+    aim = grasp_point(cube)[:2]
+    image = np.full((AIM_SIZE, AIM_SIZE, 3), 40, np.uint8)
+    middle = AIM_SIZE // 2
+
+    def pixel(xy) -> tuple[int, int]:
+        dx, dy = np.asarray(xy[:2], float) - aim
+        return tuple(int(v) for v in np.clip((middle - dy * AIM_PIXELS_PER_M, middle - dx * AIM_PIXELS_PER_M), 6, AIM_SIZE - 7))
+
+    half = int(CUBE_HALF * AIM_PIXELS_PER_M)
+    cx, cy = pixel(cube)
+    cv2.rectangle(image, (cx - half, cy - half), (cx + half, cy + half), (30, 170, 30), -1)
+    cv2.circle(image, (middle, middle), 9, (255, 130, 30), 2)
+    cv2.circle(image, pixel(ee), 5, (255, 255, 255), -1)
+    cv2.putText(image, "white into blue", (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+    cv2.putText(image, f"hand {100 * ee[2]:.0f} cm up", (6, AIM_SIZE - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+    cv2.rectangle(image, (0, 0), (AIM_SIZE - 1, AIM_SIZE - 1), (200, 200, 200), 1)
+    return image
 
 
 def preview(image: np.ndarray) -> np.ndarray:
@@ -482,7 +526,7 @@ def _lines(seen: Picture, state: dict, condition: Condition, left: float | None)
             f"gripper {'CLOSED' if seen.gripper_closed else 'open'} (pinch or G)   forward {100 * state['forward']:+.1f} cm (W/S)",
             "holding: pinch and open to let go" if seen.info.get("holding") and not state["key_closed"]
             else "near the cube: pinch closes" if assist == "ready" else "gripper closes only near the cube",
-            "green cube into the PINK tray, let go, move away", "N gives up   Q quits the block"]
+            "grip: white dot into blue ring, then go down", "N gives up   Q quits the block"]
 
 
 @contextmanager

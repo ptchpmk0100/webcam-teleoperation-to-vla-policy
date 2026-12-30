@@ -12,7 +12,7 @@ from teleop_il.teleop import HandFrame
 
 from rll import seeds, takeover, takeover_data, takeover_report, task_sentences
 from rll.delay_link import DelayLine, one_way_steps
-from rll.sort_expert import SortExpert
+from rll.sort_expert import SortExpert, grasp_point
 from rll.sort_harness import SEED_BLOCKS, _confusion
 from rll.sort_scene import SortEnv, sentence_for
 from rll.sort_teleop import SortAssist, SortTeleop
@@ -154,6 +154,15 @@ def test_a_cube_taken_over_is_released_only_after_the_operators_own_grip_opens(e
     control.take_over(joints)
     gripper = [control.update(_pinching(i, closed)).joint_targets[5] for i, closed in enumerate([False, False, True, False])]
     assert gripper == pytest.approx([takeover.GRIPPER_CLOSED] * 3 + [takeover.GRIPPER_OPEN])
+
+
+def test_the_aim_inset_shows_the_hand_on_the_ring_when_it_is_above_the_grasp_point():
+    cube = np.array([0.25, -0.12, 0.024])
+    aim, middle = grasp_point(cube), takeover.AIM_SIZE // 2
+    np.testing.assert_array_equal(takeover.aim_inset(cube, aim)[middle, middle], (255, 255, 255))
+    off = takeover.aim_inset(cube, aim + np.array([0.0, 0.03, 0.0]))          # 3 cm to the arm's left: left on screen
+    np.testing.assert_array_equal(off[middle, middle - 48], (255, 255, 255))
+    assert not np.array_equal(off[middle, middle], (255, 255, 255))
 
 
 def test_the_preview_keeps_the_shape_of_a_wide_camera():
