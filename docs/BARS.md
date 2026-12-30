@@ -567,3 +567,6 @@ The operator found the wrist view hard to read. The two small views now follow t
 
 ## Amendment 2026-12-30 (23:21 CET), before any counted attempt: the main bar is 15 points
 The operator chose to lower the change of the gap that the main bar asks for from 20 points to 15, in either direction. Both 95% intervals must still exclude zero. Reason: in a simulation on made-up data, a true change of 20 points passed the old bar only about half the time. This replaces "20 points" in the main bar above, also in its "Not met" wording.
+
+## Note 2026-12-30 (23:35 CET): the fingers turn with the arm, so they often meet the cube at its corners
+The operator reported that a cube met at a corner is not held. The cube always lies along the world axes, and the wrist's orientation follows the arm's pan. Measured with the scripted expert (right tray, 60 seeds, a fixed aiming error in a random direction, 600 steps): sorted with no error 58 as now and 55 with the fingers held square; 5 mm: 48 and 54; 10 mm: 26 and 46. A switch `--square-grip` (`demos` pilot cells only) holds the fingers square so the operator can try it. Whether the study changes to it is not decided; it would need a new starting policy, its score again and an entry here.

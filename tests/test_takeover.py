@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 
+import mujoco
 import numpy as np
 import pytest
 from teleop_il.dataset import DatasetWriter, read_dataset
@@ -12,7 +13,7 @@ from teleop_il.teleop import HandFrame
 
 from rll import seeds, takeover, takeover_data, takeover_report, task_sentences
 from rll.delay_link import DelayLine, one_way_steps
-from rll.sort_expert import SortExpert, grasp_point
+from rll.sort_expert import SortArmController, SortExpert, grasp_point
 from rll.sort_harness import SEED_BLOCKS, _confusion
 from rll.sort_scene import SortEnv, sentence_for
 from rll.sort_teleop import SortAssist, SortTeleop
@@ -533,3 +534,23 @@ def test_cube_only_keeps_the_cube_and_is_refused_for_takeovers(tmp_path, capsys)
     assert all(bare.object_pose(name)[1] == -3.0 for name in ("red cube", "yellow cylinder", "orange cup", "blue block"))
     code = takeover.main(["pilot", "--method", "takeovers", "--delay-ms", "0", "--cube-only", "--dry-run", "--runs-dir", str(tmp_path)])
     assert code == 1 and "--cube-only is for demos" in capsys.readouterr().err
+
+
+def test_square_grip_keeps_the_fingers_along_the_cube(tmp_path, capsys):
+    env = takeover.CubeOnlyEnv()
+    for square, limit in ((True, 10), (False, 90)):
+        env.reset(8840, tray="right")                             # this cube lies far to one side, so the arm pans
+        arm = (takeover.SquareArmController if square else SortArmController)()
+        data = mujoco.MjData(env.model)
+        target = takeover.grasp_point(env.cube_position(), square=square)
+        for _ in range(60):
+            q = arm.track(target)
+        arm_site = mujoco.mj_name2id(arm._model, mujoco.mjtObj.mjOBJ_SITE, "gripperframe")
+        data = mujoco.MjData(arm._model)
+        data.qpos[:] = q
+        mujoco.mj_forward(arm._model, data)
+        turned = data.site_xmat[arm_site].reshape(3, 3) @ arm._home_rotation.T
+        yaw = abs(np.degrees(np.arctan2(turned[1, 0], turned[0, 0])))
+        assert yaw < limit if square else 30 < yaw < limit
+    code = takeover.main(["pilot", "--method", "takeovers", "--delay-ms", "0", "--square-grip", "--dry-run", "--runs-dir", str(tmp_path)])
+    assert code == 1 and "--square-grip is for demos" in capsys.readouterr().err
