@@ -462,7 +462,25 @@ class TargetDisplay(SortDisplay):
 
     While the cube is on the table it also shows the aim: a blue post at the point to lower the hand onto, and in the bottom
     left corner a close look from above (`aim_inset`). The gripper has one still finger, and coming down there clears the cube
-    with it. Only the operator sees these; the policy's cameras do not."""
+    with it. Only the operator sees these; the policy's cameras do not.
+
+    The two small views are the arm's wrist camera (where the foundation draws its top view, too like the main one here)
+    and a diagonal view from the side and above, to judge length, width and height."""
+
+    SIDE_VIEW = (65.0, -35.0, 0.62, (0.21, 0.03, 0.04))      # azimuth, elevation, distance, look-at
+
+    def __init__(self, env) -> None:
+        super().__init__(env)
+        camera = self._cams["side"]
+        camera.azimuth, camera.elevation, camera.distance, look = self.SIDE_VIEW
+        camera.lookat[:] = look
+
+    def _render(self, renderer, name: str, assist: str) -> np.ndarray:
+        if name != "top":
+            return super()._render(renderer, name, assist)
+        renderer.update_scene(self._env.data, "wrist_cam")
+        self._decorate(renderer.scene, assist)
+        return renderer.render()[:, :, ::-1].copy()
 
     def _decorate(self, scene, assist: str) -> None:
         super()._decorate(scene, assist)
@@ -480,7 +498,11 @@ class TargetDisplay(SortDisplay):
                       (0.1, 0.45, 1.0, 0.8))
 
     def compose(self, camera_bgr, lines, assist: str = "off", banner: str = "") -> np.ndarray:
+        import cv2
         window = super().compose(camera_bgr, lines, assist=assist, banner=banner)
+        left = self._size[1]                                       # the foundation writes "top" on the upper small view
+        window[2:26, left + 2:left + 62] = 0
+        cv2.putText(window, "wrist", (left + 6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         cube = getattr(self._env, "cube", None)
         if cube is not None and self._env.lift < 0.01:
             window[-AIM_SIZE - 4:-4, 4:4 + AIM_SIZE] = aim_inset(cube, self._env.ee_position())
