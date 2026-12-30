@@ -561,3 +561,6 @@ The operator also asked to have only the green cube for now (`--cube-only`, `dem
 
 ## Amendment 2026-12-30 (23:15 CET), before the four sets of the second reading: the operator's two small views
 The operator found the top view almost the same as the main view and the side view too far to help. The top view is replaced by the wrist camera's view, and the side view is now diagonal from above. Only the operator's window changes; the stored cameras and joints are the same. All four sets of the second reading, and every later pilot cell and block, use these views. The first reading and gate 1 used the old ones.
+
+## Amendment 2026-12-30 (23:25 CET), still before the four sets of the second reading: two finger-side views
+The operator found the wrist view hard to read. The two small views now follow the gripper, one from the side of the still finger and one from the side of the opening finger. This replaces the views of the amendment before; the four sets and everything later use these. Only the operator's window changes.

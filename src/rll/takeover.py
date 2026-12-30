@@ -464,23 +464,21 @@ class TargetDisplay(SortDisplay):
     left corner a close look from above (`aim_inset`). The gripper has one still finger, and coming down there clears the cube
     with it. Only the operator sees these; the policy's cameras do not.
 
-    The two small views are the arm's wrist camera (where the foundation draws its top view, too like the main one here)
-    and a diagonal view from the side and above, to judge length, width and height."""
+    The two small views look at the gripper from either side, from slightly behind and above, and follow it: above, from
+    the side of the still finger; below, from the side of the finger that opens."""
 
-    SIDE_VIEW = (65.0, -35.0, 0.62, (0.21, 0.03, 0.04))      # azimuth, elevation, distance, look-at
-
-    def __init__(self, env) -> None:
-        super().__init__(env)
-        camera = self._cams["side"]
-        camera.azimuth, camera.elevation, camera.distance, look = self.SIDE_VIEW
-        camera.lookat[:] = look
+    FINGER_VIEWS = {"top": -70.0, "side": 70.0}       # azimuth for an arm pointing straight ahead; turns with the arm
+    FINGER_ELEVATION, FINGER_DISTANCE = -28.0, 0.36   # any farther and the cell's posts get in the way
+    PAN_X = 0.038                                     # where the arm turns, on its x axis
 
     def _render(self, renderer, name: str, assist: str) -> np.ndarray:
-        if name != "top":
-            return super()._render(renderer, name, assist)
-        renderer.update_scene(self._env.data, "wrist_cam")
-        self._decorate(renderer.scene, assist)
-        return renderer.render()[:, :, ::-1].copy()
+        if name in self.FINGER_VIEWS:
+            ee, camera = self._env.ee_position(), self._cams[name]
+            pan = math.degrees(math.atan2(ee[1], ee[0] - self.PAN_X))
+            camera.azimuth = self.FINGER_VIEWS[name] + pan
+            camera.elevation, camera.distance = self.FINGER_ELEVATION, self.FINGER_DISTANCE
+            camera.lookat[:] = (ee[0], ee[1], max(ee[2] - 0.03, 0.04))
+        return super()._render(renderer, name, assist)
 
     def _decorate(self, scene, assist: str) -> None:
         super()._decorate(scene, assist)
@@ -500,9 +498,10 @@ class TargetDisplay(SortDisplay):
     def compose(self, camera_bgr, lines, assist: str = "off", banner: str = "") -> np.ndarray:
         import cv2
         window = super().compose(camera_bgr, lines, assist=assist, banner=banner)
-        left = self._size[1]                                       # the foundation writes "top" on the upper small view
-        window[2:26, left + 2:left + 62] = 0
-        cv2.putText(window, "wrist", (left + 6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        left, height = self._size[1], self._small_size[0]          # over the foundation's "top" and "side" labels
+        for y, text in ((0, "still finger side"), (height, "open finger side")):
+            window[y + 2:y + 26, left + 2:left + 160] = 0
+            cv2.putText(window, text, (left + 6, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         cube = getattr(self._env, "cube", None)
         if cube is not None and self._env.lift < 0.01:
             window[-AIM_SIZE - 4:-4, 4:4 + AIM_SIZE] = aim_inset(cube, self._env.ee_position())
