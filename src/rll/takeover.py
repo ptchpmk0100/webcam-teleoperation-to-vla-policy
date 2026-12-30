@@ -63,6 +63,7 @@ RECHECK_DELAYS = (400, 0, 400, 0)             # the second reading of pilot gate
 RECHECK_CELLS = (4, 5, 6, 7)                  # its pilot seed blocks, none of them used by another pilot cell
 MAX_STEPS = 800                              # 40 s for a demonstration, for the policy, and for the operator after a takeover
 RESET_SECONDS = 2.0                          # pause between attempts, counted as "resetting"
+BACK_WITHIN = 0.05                           # metres from the start position that count as moved back after a takeover
 CLOSED_BELOW = (GRIPPER_CLOSED + GRIPPER_OPEN) / 2      # a gripper target below this counts as closed
 PHASES = ("watching", "waiting", "driving", "resetting")
 BLOCK_FILE = "block.json"
@@ -153,6 +154,13 @@ class OperatorControl:
     def __init__(self, env: SortEnv) -> None:
         self._env, self._teleop, self._gate = env, TrayTeleop(HAND_CONFIG), SortAssist()
         self._kept_closed = False
+        self._home: np.ndarray | None = None
+        self._back: np.ndarray | None = None                 # the point still to move back to, after a takeover
+        self.moved_back: bool | None = None                  # None until a takeover
+
+    def start_here(self) -> None:
+        """Call at the start of an episode: where the arm is now is the familiar position to move back to on a takeover."""
+        self._home = self._env.ee_position().copy()
 
     @property
     def fired(self) -> int:
@@ -163,17 +171,21 @@ class OperatorControl:
         (G) and opened it again, so a cube the policy already holds is not dropped."""
         self._teleop.resume_from(joints)
         self._kept_closed = float(joints[5]) < CLOSED_BELOW
+        self._back, self.moved_back = self._home, False
 
     def update(self, frame: HandFrame) -> TeleopOutput:
         out = self._teleop.update(frame)
+        if self._back is not None and np.linalg.norm(self._env.ee_position() - self._back) <= BACK_WITHIN:
+            self._back, self.moved_back = None, True
+        back = {} if self._back is None else {"back": self._back}
         if self._kept_closed:
             if out.joint_targets[5] != GRIPPER_CLOSED:
                 joints = out.joint_targets.copy()
                 joints[5] = GRIPPER_CLOSED
-                return replace(out, joint_targets=joints, info={**out.info, "assist": "off", "holding": True, "kept": True})
+                return replace(out, joint_targets=joints, info={**out.info, **back, "assist": "off", "holding": True, "kept": True})
             self._kept_closed, self._gate._holding = False, True
         out = self._gate.update(out, ee=self._env.ee_position(), cube=self._env.cube_position())
-        return replace(out, info={**out.info, "holding": self._gate._holding})
+        return replace(out, info={**out.info, **back, "holding": self._gate._holding})
 
 
 # ---- the time log --------------------------------------------------------------------------------------------------------
@@ -208,9 +220,11 @@ class Attempt:
     steps: int
     takeover_step: int | None                # the step at which the operator got control
     episode: Episode | None = None
+    moved_back: bool | None = None           # after a takeover: whether the arm reached the start position again
 
     def as_json(self) -> dict:
         return {"seed": self.seed, "outcome": self.outcome, "steps": self.steps, "takeover_step": self.takeover_step,
+                "moved_back": self.moved_back,
                 "stored": self.episode is not None,
                 "operator_steps": None if self.episode is None else self.episode.steps}
 
@@ -246,6 +260,7 @@ def run_attempt(env: SortEnv, seed: int, condition: Condition, operator: Operato
         elif hasattr(policy, "reset"):
             policy.reset()
     control = OperatorControl(env)
+    control.start_here()
     delay = one_way_steps(condition.delay_ms)
     info: dict = {}
     pictures = DelayLine(delay, before=_picture(env, "policy" if takeovers else "nobody", info))
@@ -291,7 +306,7 @@ def run_attempt(env: SortEnv, seed: int, condition: Condition, operator: Operato
                 log.mark("waiting", step=True)
             break
     episode = _episode(seed, start, rows, flagged, control.fired, source) if outcome == "sorted" else None
-    return Attempt(seed, outcome, step, began, episode)
+    return Attempt(seed, outcome, step, began, episode, control.moved_back)
 
 
 # ---- one block -----------------------------------------------------------------------------------------------------------
@@ -434,6 +449,7 @@ class PictureView:
         self.data.qpos[:], self.data.qvel[:] = seen.qpos, seen.qvel
         mujoco.mj_forward(self.model, self.data)
         self._ee, self.cube, self.lift = seen.ee, seen.cube, seen.lift
+        self.back = seen.info.get("back")
 
     def ee_position(self) -> np.ndarray:
         return self._ee.copy()
@@ -453,6 +469,9 @@ class TargetDisplay(SortDisplay):
         (x, y), (hx, hy), z = tray.center_xy, tray.half_xy, tray.wall_height + 0.002
         for dx, dy, sx, sy in ((hx, 0, 0.003, hy), (-hx, 0, 0.003, hy), (0, hy, hx, 0.003), (0, -hy, hx, 0.003)):
             self._add(scene, mujoco.mjtGeom.mjGEOM_BOX, [sx, sy, 0.002], [x + dx, y + dy, z], (1.0, 0.1, 0.8, 1.0))
+        back = getattr(self._env, "back", None)
+        if back is not None:
+            self._add(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [0.012, 0, 0], list(back), (1.0, 0.85, 0.0, 0.8))
         cube = getattr(self._env, "cube", None)
         if cube is not None and self._env.lift < 0.01:
             aim_x, aim_y = grasp_point(cube)[:2]
@@ -523,7 +542,7 @@ def _lines(seen: Picture, state: dict, condition: Condition, left: float | None)
     else:
         who = "YOU drive"
     assist = seen.info.get("assist", "off")
-    return [who, f"{condition.method}, {condition.delay_ms} ms added", *([] if left is None else [f"{max(left, 0) / 60:.1f} min left"]),
+    return [who, *(["first move back to the yellow ball"] if "back" in seen.info else []), f"{condition.method}, {condition.delay_ms} ms added", *([] if left is None else [f"{max(left, 0) / 60:.1f} min left"]),
             "clutch ENGAGED (SPACE releases)" if state["engaged"] else "clutch released: press SPACE",
             f"gripper {'CLOSED' if state['key_closed'] else 'open'} (G)   forward {100 * state['forward']:+.1f} cm (W/S)",
             "near the cube: G closes" if assist == "ready" else "gripper closes only near the cube",

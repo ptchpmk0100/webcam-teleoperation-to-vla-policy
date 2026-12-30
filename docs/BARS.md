@@ -543,3 +543,13 @@ The operator chose to read gate 2 once more, with more attempts, because 10 per 
 
 ## Note 2026-12-30 (14:57 CET): second reading of gate 2 paused
 Set 1 was started twice and stopped after 7 attempts each (`runs/20261230T134744Z-delay-recheck-1`, `runs/20261230T135211Z-delay-recheck-1`): the operator reported uneven movement while other programs competed for the computer. Neither is used. All four sets are recorded from set 1, as fixed above; the operator has by then seen some layouts of set 1.
+
+## Amendment 2026-12-30 (15:40 CET), before any counted takeover attempt: move back first, then finish
+The proposal and the simulation plan say that on a takeover the operator first moves the arm back to a familiar position and then finishes; this file and `rll.takeover` did not. The operator confirmed the rule. Fixed now:
+- **Familiar position:** where the gripper is at the start of every attempt. After a takeover the window shows a yellow ball there until the gripper has been within 5 cm of it once. A cube already held is carried along.
+- The move back counts in the 30 s of driving and in the condition's 60 minutes, and is stored as part of the operator's part.
+- The tool does not enforce it. Each attempt records `moved_back`; a takeover that was sorted without it is still counted and stored, and the number of these is reported.
+- Applies to the takeover pilot cell and all takeover blocks. `demos` attempts start there already.
+
+## Result 2026-12-30: gate 4 met
+The starting policy sorts 61 of 100 (`dev`, 800 steps, scored on Kaggle).

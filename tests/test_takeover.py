@@ -152,6 +152,26 @@ def test_a_cube_taken_over_is_released_only_after_the_operators_own_grip_opens(e
     assert gripper == pytest.approx([takeover.GRIPPER_CLOSED] * 3 + [takeover.GRIPPER_OPEN])
 
 
+def test_after_a_takeover_the_start_position_is_asked_for_until_the_arm_is_back_there(env):
+    env.reset(takeover.DELAY_PILOT_SEEDS[0], tray=takeover.TRAY)
+    control = takeover.OperatorControl(env)
+    control.start_here()
+    home = env.ee_position().copy()
+    assert control.moved_back is None
+    away = env.data.ctrl.copy()
+    away[0] += 0.5
+    for _ in range(40):
+        env.step(away)
+    control.take_over(env.data.ctrl.copy())
+    idle = HandFrame(0.0, None, None, False, False, 0.0)
+    assert np.allclose(control.update(idle).info["back"], home) and control.moved_back is False
+    start = env.data.ctrl.copy()
+    start[0] -= 0.5
+    for _ in range(60):
+        env.step(start)
+    assert "back" not in control.update(idle).info and control.moved_back is True
+
+
 def test_the_aim_inset_shows_the_hand_on_the_ring_when_it_is_above_the_grasp_point():
     cube = np.array([0.25, -0.12, 0.024])
     aim, middle = grasp_point(cube), takeover.AIM_SIZE // 2
