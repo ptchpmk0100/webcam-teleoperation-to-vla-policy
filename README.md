@@ -182,6 +182,7 @@ Each result and the command that prints it are in the section linked.
 | S1/A7 | One table of success and latency per trained policy, task and sentence, built from the harness runs and compared with this README | PASS on development v2: the table below matches nine harness runs (exit 0); it holds no held-out score | [Policy comparison table](#policy-comparison-table-s1a7) |
 | S1/sorting | ACT from two cameras sorts the green cube into a named tray (one model per tray, then one model for all three) | 36 to 72 of 100 on development seeds; working bar 80 not reached | [Sorting scene](#sorting-scene-s1) |
 | S1/A7b | Clips of the 100-demo ACT policies, one success and one failure per task, with labels checked against the harness | PASS: 4 clip labels match simulator state (exit 0 for each manifest); the check needs the local run folders | [Policy videos](#policy-videos-s1a7b) |
+| Delay study (tool) | Demonstrations against takeover corrections over a delayed link: recording, replay check, Kaggle training and scoring, analysis | built and tested with a scripted operator; no person has recorded yet, no result | [Delay study](#delay-study-demonstrations-against-takeovers-recording-tool) |
 
 ## Stress suite (A1)
 
@@ -1840,6 +1841,42 @@ Checks on the input and the rollout:
   (commit `4ae783a`). Every layout changed, and the scores above were measured after that fix.
 
 A picture of the scene: `env -u PYTHONPATH MUJOCO_GL=egl uv run python scripts/sort_scene_preview.py` writes it under `runs/`.
+
+## Delay study: demonstrations against takeovers (recording tool)
+
+A tool to compare two ways of spending operator time when the network is slow: driving the whole task (`demos`), or watching a trained policy and
+taking over when it fails (`takeovers`), at 0, 200 and 400 ms of added round trip. **No person has recorded with it yet and there is no result.** The rules and bars are in
+`docs/BARS.md` ("the delay study"), written before the first attempt.
+
+Recording needs the webcam and runs on the operator's computer. Training and scoring run on Kaggle.
+
+```
+export MUJOCO_GL=egl CK=<the place_act_100 pretrained_model folder>
+R="env -u PYTHONPATH uv run python -m"
+$R rll.takeover plan                                                                     # the 18 blocks in their fixed order
+# pilot: warm up, then three cells of ten attempts
+$R rll.takeover pilot --practice --method demos --delay-ms 0
+$R rll.takeover pilot --method demos --delay-ms 0
+$R rll.takeover pilot --method demos --delay-ms 400
+$R rll.takeover pilot --method takeovers --delay-ms 0 --policy lerobot:$CK
+python3 tools/kaggle_delay_study.py bundle --checkpoint $CK --out pilot.zip              # score the starting policy: notebooks/delay_study_kaggle.ipynb
+$R rll.takeover_report pilot runs/*-delay-pilot --start-score <result.json from Kaggle>
+# main study, only if the pilot passes: blocks 1 to 18, 20 minutes each
+$R rll.takeover record --block 1 --policy lerobot:$CK
+$R rll.takeover_data check runs/*-delay-block-01                                         # replay what was stored
+$R rll.takeover_data build --start <the place-demos dataset>                             # all 18 blocks -> six datasets
+python3 tools/kaggle_delay_study.py bundle --datasets runs/<stamp>-delay-datasets --out main.zip
+$R rll.takeover_report main <the delay-study folder from Kaggle>
+```
+
+Keys: T takes over, SPACE clutch, G gripper, W/S forward and back, N gives up, Q quits. T also engages the clutch. `--dry-run` replaces the webcam with a scripted operator.
+
+**What is checked.** `env -u PYTHONPATH uv run pytest tests/test_takeover.py tests/test_kaggle_delay_study.py -q`: at 0 ms the arm moves exactly as on the direct link, and at 200 and 400 ms exactly
+the same but late; the arm does not jump at a takeover and a held cube stays held; every stored episode replays to a placed cube; the time log adds up to the block's length; the analysis finds a made-up 30-point change and rarely
+reports one that is not there. One tiny training run (2 episodes, 2 steps, on a CPU, with random instead of pretrained image weights) went through rendering, export, LeRobot training and scoring.
+
+**Limits.** The Kaggle notebook has not run on Kaggle. The scripted operator tests the plumbing and says nothing about a person. The actual delay is the number of steps times the measured step time, so a slow computer adds delay: `block.json` holds
+the measured step time (`step_ms`) and the delay it implies.
 
 ## License
 

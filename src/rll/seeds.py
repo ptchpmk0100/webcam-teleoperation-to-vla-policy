@@ -24,3 +24,6 @@ SORT_TUNE_SEEDS: tuple[int, ...] = tuple(range(9_900, 10_000))      # sorting ex
 SORT_DEV_SEEDS: tuple[int, ...] = tuple(range(60_000, 60_100))      # sorting gates and null checks
 SORT_HELD_OUT_SEEDS: tuple[int, ...] = tuple(range(70_000, 70_100)) # sorting checkpoint only
 VIDEO_SORT_SEEDS: tuple[int, ...] = tuple(range(80_000, 80_020))    # clips of the sorting video: fixed before any render, never used to choose or score
+DELAY_OPERATOR_SEEDS: tuple[int, ...] = tuple(range(8_200, 8_800))  # delay study: cube layouts the operator meets, 200 per round
+DELAY_PILOT_SEEDS: tuple[int, ...] = tuple(range(8_800, 8_900))     # delay study: pilot and practice, never training data
+DELAY_DEV_SEEDS: tuple[int, ...] = tuple(range(90_000, 90_200))     # delay study: scores of its trained policies

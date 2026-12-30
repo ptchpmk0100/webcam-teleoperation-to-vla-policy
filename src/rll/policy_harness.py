@@ -48,17 +48,19 @@ from rll.pipe_policy import PipePolicy, PolicyServerError
 from rll.place import PlaceEnv
 from rll.place_expert import PlaceExpert
 from rll.run_folder import new_run_folder
-from rll.seeds import ACT_HORIZON_TUNE_SEEDS, DEV_V2, HELD_OUT_V2
+from rll.seeds import ACT_HORIZON_TUNE_SEEDS, DELAY_DEV_SEEDS, DEV_V2, HELD_OUT_V2
 from rll.tasks import TASKS
 
 os.environ.setdefault("MUJOCO_GL", "egl")               # images are rendered offscreen
 
 REPO = Path(__file__).resolve().parents[2]
-SEED_BLOCKS = {"dev": DEV_V2, "held-out": HELD_OUT_V2, "horizon-tune": ACT_HORIZON_TUNE_SEEDS}
+SEED_BLOCKS = {"dev": DEV_V2, "held-out": HELD_OUT_V2, "horizon-tune": ACT_HORIZON_TUNE_SEEDS,
+               "delay-dev": DELAY_DEV_SEEDS}
 SCENES = {c.name: c for c in (STANDARD, TURNED, SIZE, HEAVY_SLIPPERY, START_POSE, PUSH, NOISE, DELAY)}
 BUILT_IN = ("do-nothing", "random", "expert")
 SEED_LIST = "list:"
 TRAINING_SEED_LIMIT = 10_000          # demos and training are below it; every held-out and development block is above
+MAX_STEPS_LIMIT = 2_000
 VIDEO_SCALE = 3
 VIDEO_FPS = 20
 MAX_VIDEO_SEEDS = 10
@@ -285,7 +287,8 @@ def _parser() -> argparse.ArgumentParser:
     score.add_argument("--task", action="append", default=[], help="lift or place, repeatable (default: both)")
     score.add_argument("--paraphrase", action="append", default=[], help="0, 1, 2 or all, repeatable (default: 0)")
     score.add_argument("--scene", action="append", default=[], help="a stress condition, repeatable (default: standard)")
-    score.add_argument("--seeds", default="dev", help="dev (default), held-out, horizon-tune (choosing execution options only), or "
+    score.add_argument("--seeds", default="dev", help="dev (default), held-out, horizon-tune (choosing execution options only), "
+                            "delay-dev (the delay study's 200), or "
                             "list:S1,S2,... (training seeds below 10000, a diagnosis and not a score)")
     score.add_argument("--checkpoint", default=None, help="the name of the checkpoint a held-out score belongs to")
     score.add_argument("--video", default="", help="comma-separated seeds to record for every cell")
@@ -293,6 +296,8 @@ def _parser() -> argparse.ArgumentParser:
                        help="lerobot policies only: actions executed per prediction (default: the checkpoint's own)")
     score.add_argument("--temporal-ensemble", type=float, default=None,
                        help="lerobot policies only: ACT temporal ensemble coefficient (one action executed per prediction)")
+    score.add_argument("--max-steps", type=int, default=MAX_STEPS,
+                       help="control steps per episode (default: %(default)s, 15 s); the result records any other value")
     return parser
 
 
@@ -311,6 +316,7 @@ class Plan:
     video_seeds: frozenset[int]
     execution: dict | None = None
     diagnosis: bool = False
+    max_steps: int = MAX_STEPS
 
 
 def _plan(args, seed_blocks) -> Plan:
@@ -320,6 +326,8 @@ def _plan(args, seed_blocks) -> Plan:
                            "lerobot-cuda:CHECKPOINT_DIR or pipe:COMMAND)")
     for spec in args.policy:
         parse_policy(spec)
+    if not 1 <= args.max_steps <= MAX_STEPS_LIMIT:
+        raise HarnessError(f"--max-steps is 1 to {MAX_STEPS_LIMIT}")
     diagnosis = args.seeds.startswith(SEED_LIST)
     if not diagnosis and args.seeds not in seed_blocks:
         raise HarnessError(f"unknown seed block {args.seeds!r}; choose from {', '.join(seed_blocks)} or {SEED_LIST}S1,S2,...")
@@ -340,7 +348,7 @@ def _plan(args, seed_blocks) -> Plan:
         check_cell(*cell)
     video_seeds = parse_video_seeds(args.video, seeds)
     execution = execution_options(args.n_action_steps, args.temporal_ensemble, args.policy)
-    return Plan(list(args.policy), cells, seeds, video_seeds, execution, diagnosis)
+    return Plan(list(args.policy), cells, seeds, video_seeds, execution, diagnosis, args.max_steps)
 
 
 def parse_video_seeds(text: str, seeds) -> frozenset[int]:
@@ -389,7 +397,8 @@ def _score_all(plan: Plan, env_factory, staging: Path) -> list[CellResult]:
                 env = env_factory(task, scene)
                 video = VideoSpec(plan.video_seeds, staging / "videos", f"policy{index}_{task}_p{paraphrase}_{scene}") \
                     if plan.video_seeds else None
-                cell = score_cell(policies.get(spec, task, env), task, paraphrase, scene, plan.seeds, env=env, video=video)
+                cell = score_cell(policies.get(spec, task, env), task, paraphrase, scene, plan.seeds, env=env, max_steps=plan.max_steps,
+                                  video=video)
                 cell.policy = spec
                 for clip in cell.clips:
                     clip["policy"] = spec
@@ -429,7 +438,8 @@ def _run(args, argv, seed_blocks, env_factory) -> int:
         **({"diagnosis": True, "seed_list": list(plan.seeds)} if plan.diagnosis else {}),
         "n": len(plan.seeds), "seconds": time.time() - started, "policies": plan.policies,
         "cells": [r.as_json() for r in results], "null_checks": null_checks, "null_problems": problems,
-        "passed": passed, **({"execution": plan.execution} if plan.execution else {})}, indent=2) + "\n")
+        "passed": passed, **({"max_steps": plan.max_steps} if plan.max_steps != MAX_STEPS else {}),
+        **({"execution": plan.execution} if plan.execution else {})}, indent=2) + "\n")
     print(table)
     print(f"{'PASS' if passed else 'FAIL'}: {folder}")
     return 0 if passed else 1
