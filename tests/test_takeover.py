@@ -523,3 +523,13 @@ def test_a_recheck_set_takes_only_its_own_delay(tmp_path, capsys):
     assert "set 1 is 10 attempts with --method demos --delay-ms 400" in capsys.readouterr().err
     used = {takeover.CONDITIONS.index(Condition(m, d)) for m, d in (("demos", 0), ("demos", 400), ("takeovers", 0))}
     assert not set(takeover.RECHECK_CELLS) & (used | {9})
+
+
+def test_cube_only_keeps_the_cube_and_is_refused_for_takeovers(tmp_path, capsys):
+    full, bare = takeover.SortEnv(), takeover.CubeOnlyEnv()
+    full.reset(8840, tray="right")
+    bare.reset(8840, tray="right")
+    np.testing.assert_array_equal(bare.object_pose("green cube"), full.object_pose("green cube"))
+    assert all(bare.object_pose(name)[1] == -3.0 for name in ("red cube", "yellow cylinder", "orange cup", "blue block"))
+    code = takeover.main(["pilot", "--method", "takeovers", "--delay-ms", "0", "--cube-only", "--dry-run", "--runs-dir", str(tmp_path)])
+    assert code == 1 and "--cube-only is for demos" in capsys.readouterr().err

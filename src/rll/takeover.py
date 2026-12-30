@@ -44,7 +44,7 @@ from rll.pipe_policy import PipePolicy
 from rll.run_folder import new_run_folder
 from rll.seeds import DELAY_OPERATOR_SEEDS, DELAY_PILOT_SEEDS
 from rll.sort_expert import GRASP_Z, HOVER_Z, grasp_point
-from rll.sort_scene import CAMERAS, CUBE_HALF, TRAYS, SortEnv, sentence_for
+from rll.sort_scene import CAMERAS, CUBE_HALF, OBJECTS, TARGET_OBJECT, TRAYS, SortEnv, sentence_for
 from rll.sort_teleop import SORT_TELEOP_CONFIG, SortAssist, SortDisplay, SortTeleop
 
 TRAY = "right"
@@ -60,6 +60,7 @@ ORDER_SEED = 20261230                        # fixes the order of the blocks; ch
 SEEDS_PER_ROUND = len(DELAY_OPERATOR_SEEDS) // ROUNDS
 PILOT_ATTEMPTS = 10
 RECHECK_DELAYS = (400, 0, 400, 0)             # the second reading of pilot gate 2: demos, in this order (docs/BARS.md)
+WINDOW = "sorting (Q quits)"
 RECHECK_CELLS = (4, 5, 6, 7)                  # its pilot seed blocks, none of them used by another pilot cell
 MAX_STEPS = 800                              # 40 s for a demonstration, for the policy, and for the operator after a takeover
 RESET_SECONDS = 2.0                          # pause between attempts, counted as "resetting"
@@ -550,7 +551,8 @@ def _lines(seen: Picture, state: dict, condition: Condition, left: float | None)
 
 
 @contextmanager
-def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1280, 960)):
+def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1280, 960),
+                     full_screen: bool = False):
     """Yields `new_operator(deadline)` for `run_block`, on the webcam, the hand tracker and one window."""
     import cv2
     from teleop_il import live
@@ -570,6 +572,9 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
         display = TargetDisplay(view)
         cleanup.callback(display.close)
         cleanup.callback(cv2.destroyAllWindows)
+        if full_screen:                              # only how the window is shown: nothing stored comes from it
+            cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO | cv2.WINDOW_GUI_NORMAL)
+            cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
         last_ms = -1
 
         def new_operator(deadline):
@@ -593,7 +598,7 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
                 assist = seen.info.get("assist", "off")
                 banner = "SORTED!" if seen.sorted else ""
                 left = None if deadline is None else deadline - now
-                cv2.imshow("sorting (Q quits)", display.compose(preview(image) if ok else None, _lines(seen, state, condition, left),
+                cv2.imshow(WINDOW, display.compose(preview(image) if ok else None, _lines(seen, state, condition, left),
                                                                 assist=assist, banner=banner))
                 if not apply_key(cv2.waitKey(1) & 0xFF, state, condition.method):
                     return None
@@ -605,6 +610,19 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
             return operate
 
         yield new_operator
+
+
+class CubeOnlyEnv(SortEnv):
+    """The sorting scene with the other objects moved out of every camera's view. The green cube starts where it does in the
+    full scene on the same seed. Only for `demos` pilot cells: the starting policy was trained with the objects there."""
+
+    def reset(self, seed: int, tray: str | None = None) -> dict:
+        super().reset(seed, tray)
+        for i, obj in enumerate(o for o in OBJECTS if o.name != TARGET_OBJECT):
+            address = self._objects[obj.name]
+            self.data.qpos[address:address + 3] = [3.0 + 0.2 * i, -3.0, obj.half_size[2]]
+        mujoco.mj_forward(self.model, self.data)
+        return self._obs()
 
 
 # ---- command line --------------------------------------------------------------------------------------------------------
@@ -638,7 +656,8 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             raise ValueError(str(error)) from None
         if kind not in (*CHECKPOINT_KINDS, "pipe"):
             raise ValueError(f"--policy must be a trained policy, not {args.policy!r}")
-    env, policy = SortEnv(), None
+    cube_only = getattr(args, "cube_only", False)
+    env, policy = CubeOnlyEnv() if cube_only else SortEnv(), None
     try:
         if condition.method == "takeovers":                      # load and warm up before the clock starts
             policy = PipePolicy(server_command(kind, rest, {}))
@@ -648,7 +667,7 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             except HarnessError as error:
                 raise ValueError(str(error)) from None
             policy({**env.reset(seeds[0], tray=TRAY), "images": {c: env.render(c) for c in CAMERAS}, "sentence": SENTENCE})
-        record = {**record, "policy": args.policy if policy is not None else None,
+        record = {**record, "full_screen": args.full_screen, "cube_only": cube_only, "policy": args.policy if policy is not None else None,
                   "command": ["env", "-u", "PYTHONPATH", "uv", "run", "python", "-m", "rll.takeover", *argv]}
         with ExitStack() as stack:
             if args.dry_run:
@@ -659,7 +678,7 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
                 options = {"source": "synthetic", "wait": lambda seconds: None}
             else:
                 new_operator, options = stack.enter_context(
-                    webcam_operators(env.model, condition, args.camera_device, args.camera_size)), {}
+                    webcam_operators(env.model, condition, args.camera_device, args.camera_size, args.full_screen)), {}
             folder = new_run_folder(args.runs_dir, f"{name}-dry-run" if args.dry_run else name)
             print(f"recording {condition.name} to {folder}", flush=True)
             result = run_block(env, condition, seeds, new_operator, policy, folder, record=record, **limits, **options)
@@ -695,6 +714,7 @@ def main(argv=None) -> int:
     shared.add_argument("--runs-dir", type=Path, default=Path("runs"))
     shared.add_argument("--camera-device", type=int, default=0, help="webcam number, /dev/videoN")
     shared.add_argument("--camera-size", default="1280x960")
+    shared.add_argument("--full-screen", action="store_true", help="show the operator window on the whole screen")
     shared.add_argument("--dry-run", action="store_true", help="a scripted operator instead of the webcam; never study data")
     record = sub.add_parser("record", parents=[shared], help="record one block of the plan")
     record.add_argument("--block", type=int, required=True)
@@ -705,6 +725,7 @@ def main(argv=None) -> int:
     pilot.add_argument("--attempts", type=int, default=PILOT_ATTEMPTS)
     pilot.add_argument("--recheck", type=int, choices=range(1, len(RECHECK_DELAYS) + 1), default=None,
                        help="one of the four sets of the second reading of gate 2")
+    pilot.add_argument("--cube-only", action="store_true", help="show no other objects than the green cube (demos only)")
     pilot.add_argument("--practice", action="store_true", help="warm-up on other seeds, not read by the pilot gates")
     try:
         args = parser.parse_args(argv)
@@ -717,6 +738,8 @@ def main(argv=None) -> int:
             if not 1 <= args.attempts <= PILOT_ATTEMPTS:
                 raise ValueError(f"--attempts is 1 to {PILOT_ATTEMPTS}")
             condition = Condition(args.method, args.delay_ms)
+            if args.cube_only and args.method != "demos":
+                raise ValueError("--cube-only is for demos: the starting policy was trained with the other objects there")
             # Each pilot cell has its own ten layouts, so a later cell is not rehearsed; practice has the block's last ten.
             cell = len(DELAY_PILOT_SEEDS) // PILOT_ATTEMPTS - 1 if args.practice else CONDITIONS.index(condition)
             seeds = DELAY_PILOT_SEEDS[cell * PILOT_ATTEMPTS:(cell + 1) * PILOT_ATTEMPTS]

@@ -553,3 +553,8 @@ The proposal and the simulation plan say that on a takeover the operator first m
 
 ## Result 2026-12-30: gate 4 met
 The starting policy sorts 61 of 100 (`dev`, 800 steps, scored on Kaggle).
+
+## Amendment 2026-12-30 (23:00 CET), before the four sets of the second reading: full screen
+The operator asked for the window on the whole screen (`--full-screen`). It changes only how large the operator sees the picture; the stored cameras and joints are the same. Each attempt folder records `full_screen`. All four sets of the second reading, and every later pilot cell and block, use it. The first reading and gate 1 were recorded in the small window.
+
+The operator also asked to have only the green cube for now (`--cube-only`, `demos` pilot cells only; the other three objects are moved out of view, trays stay, the cube starts where it did). All four sets of the second reading use it, so gate 2 is read on an easier scene than the study's; the report says so. Takeover cells and main blocks keep all objects, because the starting policy was trained and scored with them. A study without them needs a new starting policy, its score again, and a new entry here.
