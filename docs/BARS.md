@@ -540,3 +540,6 @@ The operator chose to read gate 2 once more, with more attempts, because 10 per 
 - Four sets of 10 `demos` attempts in the order 400, 0, 400, 0 ms (`pilot --recheck 1..4`), each on pilot seeds no other pilot cell uses.
 - Gate 2 is judged on these 40 alone: at 400 ms the median time of sorted attempts at least 25% longer, or at least 6 fewer sorted out of 20.
 - Both readings are reported. There is no third reading. If it fails, the main recording does not start at 400 ms, and any change of delay or task is a new entry here.
+
+## Note 2026-12-30 (14:57 CET): second reading of gate 2 paused
+Set 1 was started twice and stopped after 7 attempts each (`runs/20261230T134744Z-delay-recheck-1`, `runs/20261230T135211Z-delay-recheck-1`): the operator reported uneven movement while other programs competed for the computer. Neither is used. All four sets are recorded from set 1, as fixed above; the operator has by then seen some layouts of set 1.
