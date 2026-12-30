@@ -550,6 +550,19 @@ def _lines(seen: Picture, state: dict, condition: Condition, left: float | None)
             "grip: white dot into blue ring, then go down", "N gives up   Q quits the block"]
 
 
+def _fill_screen(cv2) -> None:
+    """Some desktops ignore a full-screen request for a window that is not on screen yet, so show a picture first. The
+    resize keeps the window large where full screen is refused altogether."""
+    cv2.imshow(WINDOW, np.zeros((720, 1280, 3), np.uint8))
+    for _ in range(10):
+        cv2.waitKey(30)
+    cv2.resizeWindow(WINDOW, 1600, 900)
+    cv2.waitKey(30)
+    cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    for _ in range(10):
+        cv2.waitKey(30)
+
+
 @contextmanager
 def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1280, 960),
                      full_screen: bool = False):
@@ -574,7 +587,7 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
         cleanup.callback(cv2.destroyAllWindows)
         if full_screen:                              # only how the window is shown: nothing stored comes from it
             cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO | cv2.WINDOW_GUI_NORMAL)
-            cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+            _fill_screen(cv2)
         last_ms = -1
 
         def new_operator(deadline):
