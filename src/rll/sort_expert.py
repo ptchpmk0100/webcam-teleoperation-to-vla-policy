@@ -8,11 +8,10 @@ import sys
 import time
 from pathlib import Path
 
-import mink
 import mujoco
 import numpy as np
 from teleop_il.evaluation import HoldPolicy, RandomPolicy
-from teleop_il.ik import _IK_DT, GRIPPER_CLOSED, GRIPPER_OPEN, ArmController, _align_axis_down
+from teleop_il.ik import GRIPPER_CLOSED, GRIPPER_OPEN, ArmController, _align_axis_down
 
 from rll.gate import null_verdict
 from rll.run_folder import new_run_folder
@@ -66,23 +65,10 @@ class SortArmController(ArmController):
         return data.site_xpos[self._gripper_site]
 
 
-class SquareArmController(SortArmController):
-    """The wrist turns against the arm's pan, so the fingers stay square to the cube's sides (the cube always lies along the
-    world axes) instead of turning with the arm and meeting its corners."""
-
-    def track(self, target_position, iterations: int = 8) -> np.ndarray:
-        target = np.asarray(target_position, dtype=float)
-        self._task.set_target(mink.SE3.from_rotation_and_translation(mink.SO3.from_matrix(self._home_rotation), target))
-        for _ in range(iterations):
-            velocity = mink.solve_ik(self._cfg, [self._task], _IK_DT, "daqp", 1e-3, limits=self._limits)
-            self._cfg.integrate_inplace(velocity, _IK_DT)
-        return self._cfg.q.copy()
-
-
-def grasp_point(cube_xyz, z: float = GRASP_Z, *, square: bool = False) -> np.ndarray:
+def grasp_point(cube_xyz, z: float = GRASP_Z) -> np.ndarray:
     """Return the flipped-jaw gripper-frame target for a cube centre."""
     cx, cy = float(cube_xyz[0]), float(cube_xyz[1])
-    yaw = 0.0 if square else math.atan2(cy, cx)
+    yaw = math.atan2(cy, cx)
     closing_axis = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
     jaw_offset = EDGE_JAW_OFFSET if cx > 0.28 else JAW_OFFSET
     offset = jaw_offset * closing_axis

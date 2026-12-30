@@ -43,7 +43,7 @@ from rll.delay_link import ROUND_TRIPS_MS, DelayLine, one_way_steps
 from rll.pipe_policy import PipePolicy
 from rll.run_folder import new_run_folder
 from rll.seeds import DELAY_OPERATOR_SEEDS, DELAY_PILOT_SEEDS
-from rll.sort_expert import GRASP_Z, HOVER_Z, SquareArmController, grasp_point
+from rll.sort_expert import GRASP_Z, HOVER_Z, grasp_point
 from rll.sort_scene import CAMERAS, CUBE_HALF, OBJECTS, TARGET_OBJECT, TRAYS, SortEnv, sentence_for
 from rll.sort_teleop import SORT_TELEOP_CONFIG, SortAssist, SortDisplay, SortTeleop
 
@@ -153,11 +153,7 @@ class OperatorControl:
     """Hand control and gripper gate of one attempt, able to start in the middle of an episode."""
 
     def __init__(self, env: SortEnv) -> None:
-        square = getattr(env, "square_grip", False)
-        self._env, self._teleop, self._gate = env, TrayTeleop(HAND_CONFIG), SortAssist(square)
-        if square:
-            self._teleop._arm = SquareArmController()
-            self._teleop.reset()
+        self._env, self._teleop, self._gate = env, TrayTeleop(HAND_CONFIG), SortAssist()
         self._kept_closed = False
         self._home: np.ndarray | None = None
         self._back: np.ndarray | None = None                 # the point still to move back to, after a takeover
@@ -377,8 +373,7 @@ class ScriptedOperator:
 
     GAIN, MAX_NUDGE, KEY_STEPS, PATIENCE = 0.05, 0.012, 30, 450  # KEY_STEPS: the gripper's travel plus the longest link
 
-    def __init__(self, take_over_after: int | None = None, deadline: float | None = None, clock=time.monotonic, square: bool = False) -> None:
-        self.square = square
+    def __init__(self, take_over_after: int | None = None, deadline: float | None = None, clock=time.monotonic) -> None:
         self._after, self._deadline, self._clock = take_over_after, deadline, clock
         self._hand, self._step, self._closed, self._phase, self._key_step = np.zeros(3), 0, False, "hover", -100
         self._pick = None
@@ -388,18 +383,18 @@ class ScriptedOperator:
 
     def _waypoint(self, seen: Picture) -> np.ndarray:
         waited = self._step - self._key_step > self.KEY_STEPS
-        place = grasp_point([*seen.target, 0.0], square=self.square)
+        place = grasp_point([*seen.target, 0.0])
         if self._phase == "hover":
             if seen.gripper_closed and seen.lift > 0.03:         # taken over with the cube in the gripper
                 self._closed, self._phase = True, "carry"
             elif seen.gripper_closed and waited:                 # taken over with a closed, empty gripper
                 self._press(False)
-            goal = grasp_point(seen.cube, HOVER_Z, square=self.square)
+            goal = grasp_point(seen.cube, HOVER_Z)
             if not seen.gripper_closed and np.linalg.norm(seen.ee - goal) < 0.006:
                 self._phase = "down"
             return goal
         if self._phase == "down":
-            goal = grasp_point(seen.cube, GRASP_Z, square=self.square)
+            goal = grasp_point(seen.cube, GRASP_Z)
             if np.linalg.norm(seen.ee[:2] - goal[:2]) < 0.008 and seen.ee[2] < goal[2] + 0.008:
                 self._pick, self._phase = goal, "close"
                 self._press(True)
@@ -496,7 +491,7 @@ class TargetDisplay(SortDisplay):
             self._add(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [0.012, 0, 0], list(back), (1.0, 0.85, 0.0, 0.8))
         cube = getattr(self._env, "cube", None)
         if cube is not None and self._env.lift < 0.01:
-            aim_x, aim_y = grasp_point(cube, square=getattr(self._env, "square_grip", False))[:2]
+            aim_x, aim_y = grasp_point(cube)[:2]
             self._add(scene, mujoco.mjtGeom.mjGEOM_BOX, [0.0015, 0.0015, HOVER_Z / 2], [aim_x, aim_y, HOVER_Z / 2],
                       (0.1, 0.45, 1.0, 0.8))
 
@@ -509,19 +504,19 @@ class TargetDisplay(SortDisplay):
             cv2.putText(window, text, (left + 6, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         cube = getattr(self._env, "cube", None)
         if cube is not None and self._env.lift < 0.01:
-            window[-AIM_SIZE - 4:-4, 4:4 + AIM_SIZE] = aim_inset(cube, self._env.ee_position(), getattr(self._env, "square_grip", False))
+            window[-AIM_SIZE - 4:-4, 4:4 + AIM_SIZE] = aim_inset(cube, self._env.ee_position())
         return window
 
 
 AIM_SIZE, AIM_PIXELS_PER_M = 160, 1600          # the inset shows 5 cm to each side of the aim point
 
 
-def aim_inset(cube: np.ndarray, ee: np.ndarray, square: bool = False) -> np.ndarray:
+def aim_inset(cube: np.ndarray, ee: np.ndarray) -> np.ndarray:
     """A close look from straight above, without the arm that hides this in the 3D views: the cube, the point to lower the
     hand onto (blue) and the hand (white, held at the edge when farther away). Up is away from the arm's base, as in the
     main view."""
     import cv2
-    aim = grasp_point(cube, square=square)[:2]
+    aim = grasp_point(cube)[:2]
     image = np.full((AIM_SIZE, AIM_SIZE, 3), 40, np.uint8)
     middle = AIM_SIZE // 2
 
@@ -591,7 +586,7 @@ def _fill_screen(cv2) -> None:
 
 @contextmanager
 def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1280, 960),
-                     full_screen: bool = False, square_grip: bool = False):
+                     full_screen: bool = False):
     """Yields `new_operator(deadline)` for `run_block`, on the webcam, the hand tracker and one window."""
     import cv2
     from teleop_il import live
@@ -608,7 +603,6 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
         ok, image = camera.read()
         if ok:
             print(f"camera picture {image.shape[1]}x{image.shape[0]}", flush=True)
-        view.square_grip = square_grip
         display = TargetDisplay(view)
         cleanup.callback(display.close)
         cleanup.callback(cv2.destroyAllWindows)
@@ -698,7 +692,6 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             raise ValueError(f"--policy must be a trained policy, not {args.policy!r}")
     cube_only = getattr(args, "cube_only", False)
     env, policy = CubeOnlyEnv() if cube_only else SortEnv(), None
-    env.square_grip = getattr(args, "square_grip", False)
     try:
         if condition.method == "takeovers":                      # load and warm up before the clock starts
             policy = PipePolicy(server_command(kind, rest, {}))
@@ -708,18 +701,18 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             except HarnessError as error:
                 raise ValueError(str(error)) from None
             policy({**env.reset(seeds[0], tray=TRAY), "images": {c: env.render(c) for c in CAMERAS}, "sentence": SENTENCE})
-        record = {**record, "full_screen": args.full_screen, "cube_only": cube_only, "square_grip": env.square_grip, "policy": args.policy if policy is not None else None,
+        record = {**record, "full_screen": args.full_screen, "cube_only": cube_only, "policy": args.policy if policy is not None else None,
                   "command": ["env", "-u", "PYTHONPATH", "uv", "run", "python", "-m", "rll.takeover", *argv]}
         with ExitStack() as stack:
             if args.dry_run:
                 steps = 40 if condition.method == "takeovers" else None
 
                 def new_operator(deadline):
-                    return ScriptedOperator(steps, deadline, square=env.square_grip)
+                    return ScriptedOperator(steps, deadline)
                 options = {"source": "synthetic", "wait": lambda seconds: None}
             else:
                 new_operator, options = stack.enter_context(
-                    webcam_operators(env.model, condition, args.camera_device, args.camera_size, args.full_screen, env.square_grip)), {}
+                    webcam_operators(env.model, condition, args.camera_device, args.camera_size, args.full_screen)), {}
             folder = new_run_folder(args.runs_dir, f"{name}-dry-run" if args.dry_run else name)
             print(f"recording {condition.name} to {folder}", flush=True)
             result = run_block(env, condition, seeds, new_operator, policy, folder, record=record, **limits, **options)
@@ -767,7 +760,6 @@ def main(argv=None) -> int:
     pilot.add_argument("--recheck", type=int, choices=range(1, len(RECHECK_DELAYS) + 1), default=None,
                        help="one of the four sets of the second reading of gate 2")
     pilot.add_argument("--cube-only", action="store_true", help="show no other objects than the green cube (demos only)")
-    pilot.add_argument("--square-grip", action="store_true", help="keep the fingers square to the cube (demos only)")
     pilot.add_argument("--practice", action="store_true", help="warm-up on other seeds, not read by the pilot gates")
     try:
         args = parser.parse_args(argv)
@@ -782,8 +774,6 @@ def main(argv=None) -> int:
             condition = Condition(args.method, args.delay_ms)
             if args.cube_only and args.method != "demos":
                 raise ValueError("--cube-only is for demos: the starting policy was trained with the other objects there")
-            if args.square_grip and args.method != "demos":
-                raise ValueError("--square-grip is for demos: the starting policy was trained with fingers that turn with the arm")
             # Each pilot cell has its own ten layouts, so a later cell is not rehearsed; practice has the block's last ten.
             cell = len(DELAY_PILOT_SEEDS) // PILOT_ATTEMPTS - 1 if args.practice else CONDITIONS.index(condition)
             seeds = DELAY_PILOT_SEEDS[cell * PILOT_ATTEMPTS:(cell + 1) * PILOT_ATTEMPTS]
