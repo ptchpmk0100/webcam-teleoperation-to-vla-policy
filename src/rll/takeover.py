@@ -43,7 +43,7 @@ from rll.delay_link import ROUND_TRIPS_MS, DelayLine, one_way_steps
 from rll.pipe_policy import PipePolicy
 from rll.run_folder import new_run_folder
 from rll.seeds import DELAY_OPERATOR_SEEDS, DELAY_PILOT_SEEDS
-from rll.sort_expert import GRASP_Z, HOVER_Z, SortArmController, TurnArmController, grasp_point
+from rll.sort_expert import GRASP_Z, HOVER_Z, grasp_point
 from rll.sort_scene import CAMERAS, CUBE_HALF, OBJECTS, TARGET_OBJECT, TRAYS, SortEnv, sentence_for
 from rll.sort_teleop import SORT_TELEOP_CONFIG, SortAssist, SortDisplay, SortTeleop
 
@@ -59,8 +59,6 @@ BLOCK_MINUTES = 20.0
 ORDER_SEED = 20261230                        # fixes the order of the blocks; chosen once, before any recording
 SEEDS_PER_ROUND = len(DELAY_OPERATOR_SEEDS) // ROUNDS
 PILOT_ATTEMPTS = 10
-MAX_TURN = math.pi / 2                       # how far the hand can turn the fingers, either way
-TURN_SMOOTHING = 0.35                        # per camera picture: hides the tracker's shake
 RECHECK_DELAYS = (400, 0, 400, 0)             # the second reading of pilot gate 2: demos, in this order (docs/BARS.md)
 WINDOW = "sorting (Q quits)"
 RECHECK_CELLS = (4, 5, 6, 7)                  # its pilot seed blocks, none of them used by another pilot cell
@@ -143,37 +141,7 @@ Operator = Callable[[Picture], "Command | None"]           # None ends the attem
 
 class TrayTeleop(SortTeleop):
     """The sorting hand control. Its workspace box grows to hold the point where the operator gets the arm: a policy can be
-    outside it, and clipping to the box would make the arm jump.
-
-    With `hand_turn`, turning the hand like a dial (the line from the wrist to the middle knuckle) while the clutch is
-    engaged turns the fingers by the same angle. Releasing the clutch keeps the turn, like lifting a mouse."""
-
-    def __init__(self, config, hand_turn: bool = False) -> None:
-        super().__init__(config)
-        self.turn, self._turn_from, self._hand_turn = 0.0, None, hand_turn
-        if hand_turn:
-            self._arm = TurnArmController()
-            self.reset()
-
-    def update(self, frame: HandFrame) -> TeleopOutput:
-        if self._hand_turn:
-            self._read_turn(frame)
-        out = super().update(frame)
-        return replace(out, info={**out.info, "turn": self.turn}) if self._hand_turn else out
-
-    def _read_turn(self, frame: HandFrame) -> None:
-        if not frame.engage or frame.image_landmarks is None:
-            self._turn_from = None
-            return
-        along = frame.image_landmarks[9, :2] - frame.image_landmarks[0, :2]
-        angle = math.atan2(along[1], along[0] * self._cfg.image_aspect)
-        if self._turn_from is None:
-            self._turn_from = (angle, self.turn)
-        start, base = self._turn_from
-        wanted = base + math.remainder(angle - start, math.tau)    # the picture is not mirrored; the window is
-        wanted = min(max(wanted, -MAX_TURN), MAX_TURN)
-        self.turn += TURN_SMOOTHING * (wanted - self.turn)
-        self._arm.turn = self.turn
+    outside it, and clipping to the box would make the arm jump."""
 
     def resume_from(self, joints) -> None:
         super().resume_from(joints)
@@ -185,8 +153,7 @@ class OperatorControl:
     """Hand control and gripper gate of one attempt, able to start in the middle of an episode."""
 
     def __init__(self, env: SortEnv) -> None:
-        self._env, self._gate = env, SortAssist()
-        self._teleop = TrayTeleop(HAND_CONFIG, getattr(env, "hand_turn", False))
+        self._env, self._teleop, self._gate = env, TrayTeleop(HAND_CONFIG), SortAssist()
         self._kept_closed = False
         self._home: np.ndarray | None = None
         self._back: np.ndarray | None = None                 # the point still to move back to, after a takeover
@@ -218,7 +185,6 @@ class OperatorControl:
                 joints[5] = GRIPPER_CLOSED
                 return replace(out, joint_targets=joints, info={**out.info, **back, "assist": "off", "holding": True, "kept": True})
             self._kept_closed, self._gate._holding = False, True
-        self._gate.turn = self._teleop.turn
         out = self._gate.update(out, ee=self._env.ee_position(), cube=self._env.cube_position())
         return replace(out, info={**out.info, **back, "holding": self._gate._holding})
 
@@ -478,13 +444,13 @@ class PictureView:
     def __init__(self, model) -> None:
         self.model, self.data = model, mujoco.MjData(model)
         self._ee = np.zeros(3)
-        self.cube, self.lift, self.turn = None, 0.0, None
+        self.cube, self.lift = None, 0.0
 
     def show(self, seen: Picture) -> None:
         self.data.qpos[:], self.data.qvel[:] = seen.qpos, seen.qvel
         mujoco.mj_forward(self.model, self.data)
         self._ee, self.cube, self.lift = seen.ee, seen.cube, seen.lift
-        self.back, self.turn = seen.info.get("back"), seen.info.get("turn")
+        self.back = seen.info.get("back")
 
     def ee_position(self) -> np.ndarray:
         return self._ee.copy()
@@ -525,7 +491,7 @@ class TargetDisplay(SortDisplay):
             self._add(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [0.012, 0, 0], list(back), (1.0, 0.85, 0.0, 0.8))
         cube = getattr(self._env, "cube", None)
         if cube is not None and self._env.lift < 0.01:
-            aim_x, aim_y = grasp_point(cube, turn=getattr(self._env, "turn", None) or 0.0)[:2]
+            aim_x, aim_y = grasp_point(cube)[:2]
             self._add(scene, mujoco.mjtGeom.mjGEOM_BOX, [0.0015, 0.0015, HOVER_Z / 2], [aim_x, aim_y, HOVER_Z / 2],
                       (0.1, 0.45, 1.0, 0.8))
 
@@ -538,19 +504,19 @@ class TargetDisplay(SortDisplay):
             cv2.putText(window, text, (left + 6, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         cube = getattr(self._env, "cube", None)
         if cube is not None and self._env.lift < 0.01:
-            window[-AIM_SIZE - 4:-4, 4:4 + AIM_SIZE] = aim_inset(cube, self._env.ee_position(), getattr(self._env, "turn", None))
+            window[-AIM_SIZE - 4:-4, 4:4 + AIM_SIZE] = aim_inset(cube, self._env.ee_position())
         return window
 
 
 AIM_SIZE, AIM_PIXELS_PER_M = 160, 1600          # the inset shows 5 cm to each side of the aim point
 
 
-def aim_inset(cube: np.ndarray, ee: np.ndarray, turn: float | None = None) -> np.ndarray:
+def aim_inset(cube: np.ndarray, ee: np.ndarray) -> np.ndarray:
     """A close look from straight above, without the arm that hides this in the 3D views: the cube, the point to lower the
     hand onto (blue) and the hand (white, held at the edge when farther away). Up is away from the arm's base, as in the
     main view."""
     import cv2
-    aim = grasp_point(cube, turn=turn or 0.0)[:2]
+    aim = grasp_point(cube)[:2]
     image = np.full((AIM_SIZE, AIM_SIZE, 3), 40, np.uint8)
     middle = AIM_SIZE // 2
 
@@ -563,12 +529,6 @@ def aim_inset(cube: np.ndarray, ee: np.ndarray, turn: float | None = None) -> np
     cv2.rectangle(image, (cx - half, cy - half), (cx + half, cy + half), (30, 170, 30), -1)
     cv2.circle(image, (middle, middle), 9, (255, 130, 30), 2)
     cv2.circle(image, pixel(ee), 5, (255, 255, 255), -1)
-    if turn is not None:                        # the two fingers, as they point now: line them up with the cube's sides
-        yaw = math.atan2(ee[1], ee[0]) - SortArmController()._home_yaw + turn
-        along, across = np.array([math.cos(yaw), math.sin(yaw)]), np.array([-math.sin(yaw), math.cos(yaw)])
-        for side in (-1, 1):
-            middle_of_finger = np.asarray(cube[:2], float) + side * 0.028 * across
-            cv2.line(image, pixel(middle_of_finger - 0.016 * along), pixel(middle_of_finger + 0.016 * along), (0, 165, 255), 3)
     cv2.putText(image, "white into blue", (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
     cv2.putText(image, f"hand {100 * ee[2]:.0f} cm up", (6, AIM_SIZE - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
     cv2.rectangle(image, (0, 0), (AIM_SIZE - 1, AIM_SIZE - 1), (200, 200, 200), 1)
@@ -608,8 +568,7 @@ def _lines(seen: Picture, state: dict, condition: Condition, left: float | None)
             "clutch ENGAGED (SPACE releases)" if state["engaged"] else "clutch released: press SPACE",
             f"gripper {'CLOSED' if state['key_closed'] else 'open'} (G)   forward {100 * state['forward']:+.1f} cm (W/S)",
             "near the cube: G closes" if assist == "ready" else "gripper closes only near the cube",
-            "grip: white dot into blue ring, then go down",
-            *(["turn your hand: orange lines along the cube"] if "turn" in seen.info else []), "N gives up   Q quits the block"]
+            "grip: white dot into blue ring, then go down", "N gives up   Q quits the block"]
 
 
 def _fill_screen(cv2) -> None:
@@ -733,7 +692,6 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             raise ValueError(f"--policy must be a trained policy, not {args.policy!r}")
     cube_only = getattr(args, "cube_only", False)
     env, policy = CubeOnlyEnv() if cube_only else SortEnv(), None
-    env.hand_turn = args.hand_turn
     try:
         if condition.method == "takeovers":                      # load and warm up before the clock starts
             policy = PipePolicy(server_command(kind, rest, {}))
@@ -743,7 +701,7 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             except HarnessError as error:
                 raise ValueError(str(error)) from None
             policy({**env.reset(seeds[0], tray=TRAY), "images": {c: env.render(c) for c in CAMERAS}, "sentence": SENTENCE})
-        record = {**record, "full_screen": args.full_screen, "cube_only": cube_only, "hand_turn": args.hand_turn, "policy": args.policy if policy is not None else None,
+        record = {**record, "full_screen": args.full_screen, "cube_only": cube_only, "policy": args.policy if policy is not None else None,
                   "command": ["env", "-u", "PYTHONPATH", "uv", "run", "python", "-m", "rll.takeover", *argv]}
         with ExitStack() as stack:
             if args.dry_run:
@@ -791,7 +749,6 @@ def main(argv=None) -> int:
     shared.add_argument("--camera-device", type=int, default=0, help="webcam number, /dev/videoN")
     shared.add_argument("--camera-size", default="1280x960")
     shared.add_argument("--full-screen", action="store_true", help="show the operator window on the whole screen")
-    shared.add_argument("--hand-turn", action="store_true", help="turning your hand turns the fingers")
     shared.add_argument("--dry-run", action="store_true", help="a scripted operator instead of the webcam; never study data")
     record = sub.add_parser("record", parents=[shared], help="record one block of the plan")
     record.add_argument("--block", type=int, required=True)

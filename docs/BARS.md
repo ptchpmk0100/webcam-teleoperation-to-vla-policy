@@ -567,6 +567,3 @@ The operator found the wrist view hard to read. The two small views now follow t
 
 ## Amendment 2026-12-30 (23:21 CET), before any counted attempt: the main bar is 15 points
 The operator chose to lower the change of the gap that the main bar asks for from 20 points to 15, in either direction. Both 95% intervals must still exclude zero. Reason: in a simulation on made-up data, a true change of 20 points passed the old bar only about half the time. This replaces "20 points" in the main bar above, also in its "Not met" wording.
-
-## Amendment 2026-12-30 (23:50 CET), before any counted attempt: the operator may turn the fingers by turning the hand
-The fingers turn with the arm's pan while the cube always lies along the world axes, so they often met it at its corners and lost it. The operator did not want the arm or its setup changed, and asked for the hand to move the arm more naturally. With `--hand-turn`, turning the hand while the clutch is engaged turns the fingers through the SO-101's own wrist-roll joint, at most 90 degrees either way. With the hand not turned the arm behaves as before. The starting policy, its demonstrations and its score are unchanged. If the operator keeps it after trying, every counted recording uses it, and each attempt folder records `hand_turn`.
