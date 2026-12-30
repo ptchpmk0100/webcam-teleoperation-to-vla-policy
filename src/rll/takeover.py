@@ -1,4 +1,6 @@
-"""Webcam placing sessions for the delay study: full demonstrations or takeover corrections, over a delayed link.
+"""Webcam sorting sessions for the delay study: full demonstrations or takeover corrections, over a delayed link.
+
+The task is the tray scene (`rll.sort_scene`): put the green cube in the RIGHT tray.
 
   python -m rll.takeover plan                                        the 18 blocks in their fixed order
   python -m rll.takeover record --block N --policy lerobot:DIR       block N of the plan (20 minutes of wall clock)
@@ -6,11 +8,11 @@
 
 Methods. `demos`: the operator drives the arm from the start of every attempt. `takeovers`: the starting policy drives, the
 operator watches and presses T to take over; from then on the operator drives to the end of the attempt. Only the
-operator's part is stored, and only if the cube ends up placed. A policy that places the cube alone adds nothing.
+operator's part is stored, and only if the cube ends up in the tray. A policy that sorts the cube alone adds nothing.
 
 The link (`rll.delay_link`): the picture is late by half of the round trip, and hand, keys and takeover key by the other half. The
-policy and the grasp assist run beside the arm and are not delayed. The assist reads the cube's true position from the
-simulator, for both methods and at every delay.
+policy and the gripper gate run beside the arm and are not delayed. The gate lets the gripper close only near the cube, whose
+true position it reads from the simulator, for both methods and at every delay. It never moves the arm: the operator grasps.
 
 Time. A block is wall-clock time, and everything counts: watching, waiting for the link, driving, and the pause between
 attempts. The time log says how much went to each. An attempt that the end of the block cuts off is not stored.
@@ -32,27 +34,32 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
-from teleop_il.assist import AssistedTeleop
 from teleop_il.dataset import DatasetWriter, Episode
 from teleop_il.env import CONTROL_DT
-from teleop_il.expert import GRASP_Z, grasp_point
 from teleop_il.ik import GRIPPER_CLOSED, GRIPPER_OPEN
-from teleop_il.teleop import HandFrame, Teleop, TeleopConfig
+from teleop_il.teleop import HandFrame, TeleopOutput
 
 from rll.delay_link import ROUND_TRIPS_MS, DelayLine, one_way_steps
 from rll.pipe_policy import PipePolicy
-from rll.place import PlaceEnv
 from rll.run_folder import new_run_folder
 from rll.seeds import DELAY_OPERATOR_SEEDS, DELAY_PILOT_SEEDS
-from rll.tasks import TASKS
+from rll.sort_expert import GRASP_Z, HOVER_Z, grasp_point
+from rll.sort_scene import CAMERAS, TRAYS, SortEnv, sentence_for
+from rll.sort_teleop import SORT_TELEOP_CONFIG, SortAssist, SortDisplay, SortTeleop
 
+TRAY = "right"
+SENTENCE = sentence_for(TRAY)
+GAIN_SCALE = 1.5                             # hand-to-arm gain of the earlier right-tray sessions
+# The older sessions' box ended at y = -0.17, short of the grasp point of the cubes nearest the source tray's far wall.
+HAND_CONFIG = replace(SORT_TELEOP_CONFIG, low=(0.03, -0.215, 0.015), gain_y=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_y,
+                      gain_z=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_z)
 METHODS = ("demos", "takeovers")
 ROUNDS = 3                                   # every condition once per round
 BLOCK_MINUTES = 20.0
 ORDER_SEED = 20261230                        # fixes the order of the blocks; chosen once, before any recording
 SEEDS_PER_ROUND = len(DELAY_OPERATOR_SEEDS) // ROUNDS
 PILOT_ATTEMPTS = 10
-MAX_STEPS = 600                              # 30 s for a demonstration, for the policy, and for the operator after a takeover
+MAX_STEPS = 800                              # 40 s for a demonstration, for the policy, and for the operator after a takeover
 RESET_SECONDS = 2.0                          # pause between attempts, counted as "resetting"
 CLOSED_BELOW = (GRIPPER_CLOSED + GRIPPER_OPEN) / 2      # a gripper target below this counts as closed
 PHASES = ("watching", "waiting", "driving", "resetting")
@@ -107,14 +114,13 @@ class Picture:
     """What the operator's screen is drawn from: one instant of the simulator plus the arm's own status."""
     qpos: np.ndarray
     qvel: np.ndarray
-    mocap_pos: np.ndarray
     ee: np.ndarray
     cube: np.ndarray
     target: np.ndarray
     lift: float                              # height of the cube's lowest point
     gripper_closed: bool
     driver: str                              # "policy", "operator" or "nobody"
-    placed: bool = False
+    sorted: bool = False
     info: dict = field(default_factory=dict)
 
 
@@ -129,9 +135,9 @@ class Command:
 Operator = Callable[[Picture], "Command | None"]           # None ends the attempt and the block (time is up, or Q)
 
 
-class PlacingTeleop(Teleop):
-    """The foundation's hand control. Its workspace box grows to hold the point where the operator gets the arm: a policy can
-    be outside it, and clipping to the box would make the arm jump."""
+class TrayTeleop(SortTeleop):
+    """The sorting hand control. Its workspace box grows to hold the point where the operator gets the arm: a policy can be
+    outside it, and clipping to the box would make the arm jump."""
 
     def resume_from(self, joints) -> None:
         super().resume_from(joints)
@@ -139,16 +145,33 @@ class PlacingTeleop(Teleop):
         self._cfg = replace(c, low=tuple(np.minimum(c.low, self._target)), high=tuple(np.maximum(c.high, self._target)))
 
 
-class HandoverAssist(AssistedTeleop):
-    """The foundation's grasp assist, able to start in the middle of an episode."""
+class OperatorControl:
+    """Hand control and gripper gate of one attempt, able to start in the middle of an episode."""
 
-    def take_over(self, joints, frame: HandFrame) -> None:
-        """Continue from `joints` without moving the arm. A closed gripper stays closed until the operator's gripper key
-        changes, as after a grasp by the assist, so a cube the policy already holds is not dropped."""
-        self.reset()
+    def __init__(self, env: SortEnv) -> None:
+        self._env, self._teleop, self._gate = env, TrayTeleop(HAND_CONFIG), SortAssist()
+        self._kept_closed = False
+
+    @property
+    def fired(self) -> int:
+        return self._gate.fired
+
+    def take_over(self, joints) -> None:
+        """Continue from `joints` without moving the arm. A closed gripper stays closed until the operator has a closed
+        gripper key and opens it, so a cube the policy already holds is not dropped."""
         self._teleop.resume_from(joints)
-        closed = float(joints[5]) < CLOSED_BELOW
-        self._holding, self._armed, self._key_at_handback = closed, not closed, frame.close_gripper
+        self._kept_closed = float(joints[5]) < CLOSED_BELOW
+
+    def update(self, frame: HandFrame) -> TeleopOutput:
+        out = self._teleop.update(frame)
+        if self._kept_closed:
+            if not frame.close_gripper:
+                joints = out.joint_targets.copy()
+                joints[5] = GRIPPER_CLOSED
+                return replace(out, joint_targets=joints, info={**out.info, "assist": "off", "holding": True})
+            self._kept_closed, self._gate._holding = False, True
+        out = self._gate.update(out, ee=self._env.ee_position(), cube=self._env.cube_position())
+        return replace(out, info={**out.info, "holding": self._gate._holding})
 
 
 # ---- the time log --------------------------------------------------------------------------------------------------------
@@ -179,7 +202,7 @@ class TimeLog:
 @dataclass(frozen=True)
 class Attempt:
     seed: int
-    outcome: str                             # "placed", "policy alone", "gave up", "time limit" or "cut off"
+    outcome: str                             # "sorted", "policy alone", "gave up", "time limit" or "cut off"
     steps: int
     takeover_step: int | None                # the step at which the operator got control
     episode: Episode | None = None
@@ -190,15 +213,16 @@ class Attempt:
                 "operator_steps": None if self.episode is None else self.episode.steps}
 
 
-def _picture(env: PlaceEnv, driver: str, info: dict) -> Picture:
+def _picture(env: SortEnv, driver: str, info: dict) -> Picture:
     d = env.data
-    return Picture(d.qpos.copy(), d.qvel.copy(), d.mocap_pos.copy(), env.ee_position(), env.cube_position(), env.target_xy,
+    return Picture(d.qpos.copy(), d.qvel.copy(), env.ee_position(), env.cube_position(), np.array(TRAYS[TRAY].center_xy),
                    env.lift_height(), bool(d.ctrl[5] < CLOSED_BELOW), driver, bool(env.success()), dict(info))
 
 
-def _start_state(env: PlaceEnv) -> dict:
-    """The simulator state now, as the start of an episode whose clock is 0 and whose success count is empty."""
-    return {**env.snapshot(), "time": 0.0, "hold_steps": 0, "succeeded": False}
+def _start_state(env: SortEnv) -> dict:
+    """The simulator state now, as the start of an episode whose clock is 0 and whose success count is empty. The tray is not
+    stored (it is always TRAY): a dataset holds numbers only."""
+    return {**{k: v for k, v in env.snapshot().items() if k != "target_tray"}, "time": 0.0, "hold_steps": 0, "succeeded": False}
 
 
 def _episode(seed: int, start: dict, rows: list[tuple], flagged: bool, fired: int, source: str) -> Episode:
@@ -208,18 +232,18 @@ def _episode(seed: int, start: dict, rows: list[tuple], flagged: bool, fired: in
                    joint_targets=actions, cube_pose=cube, tracking_lost=lost, assist_active=active)
 
 
-def run_attempt(env: PlaceEnv, seed: int, condition: Condition, operator: Operator, policy, log: TimeLog, *,
+def run_attempt(env: SortEnv, seed: int, condition: Condition, operator: Operator, policy, log: TimeLog, *,
                 source: str = "human", max_steps: int = MAX_STEPS) -> Attempt:
     """One attempt from `env.reset(seed)`. `policy` (obs -> six joint targets) drives a `takeovers` attempt until the
     operator's takeover arrives at the arm; in a `demos` attempt the arm waits for the operator's first command."""
-    obs = env.reset(seed)
+    obs = env.reset(seed, tray=TRAY)
     takeovers = condition.method == "takeovers"
     if takeovers:
         if isinstance(policy, PipePolicy):
             policy.reset(seed)
         elif hasattr(policy, "reset"):
             policy.reset()
-    assist = HandoverAssist(PlacingTeleop(), ee=env.ee_position, cube=env.cube_position)
+    control = OperatorControl(env)
     delay = one_way_steps(condition.delay_ms)
     info: dict = {}
     pictures = DelayLine(delay, before=_picture(env, "policy" if takeovers else "nobody", info))
@@ -239,18 +263,18 @@ def run_attempt(env: PlaceEnv, seed: int, condition: Condition, operator: Operat
             break
         if began is None and command is not None and (command.take_over or not takeovers):
             began, start = step, _start_state(env)
-            env.restore({**start, "time": float(env.data.time)})         # what a replay of the stored part does
+            env.restore({**start, "time": float(env.data.time), "target_tray": TRAY})         # what a replay of the stored part does
             if takeovers:
-                assist.take_over(env.data.ctrl.copy(), command.frame)
+                control.take_over(env.data.ctrl.copy())
         if began is not None:
-            out = assist.update(command.frame)
+            out = control.update(command.frame)
             action, info, flagged = out.joint_targets, out.info, out.flagged
             rows.append((env.data.qpos.copy(), env.data.qvel.copy(), action.copy(), env.cube_pose(), out.tracking_lost,
                          out.info.get("assist") == "active"))
         elif takeovers:
-            view = {**obs, "sentence": TASKS["place"].sentences[0]}
+            view = {**obs, "sentence": SENTENCE}
             if getattr(policy, "needs_image", False):
-                view["image"] = env.render()
+                view["images"] = {camera: env.render(camera) for camera in CAMERAS}
             action = np.asarray(policy(view), float)
         else:
             action = env.data.ctrl.copy()                               # the arm holds until the operator is there
@@ -258,13 +282,13 @@ def run_attempt(env: PlaceEnv, seed: int, condition: Condition, operator: Operat
         log.mark("driving" if began is not None else "waiting" if requested else "watching", step=True)
         step += 1
         if env.success():
-            outcome = "policy alone" if began is None else "placed"
+            outcome = "policy alone" if began is None else "sorted"
             for _ in range(delay):                                      # the operator sees it when the picture arrives
                 if operator(pictures.push(_picture(env, driver, info))) is None:
                     break
                 log.mark("waiting", step=True)
             break
-    episode = _episode(seed, start, rows, flagged, assist.fired, source) if outcome == "placed" else None
+    episode = _episode(seed, start, rows, flagged, control.fired, source) if outcome == "sorted" else None
     return Attempt(seed, outcome, step, began, episode)
 
 
@@ -316,7 +340,7 @@ def run_block(env, condition: Condition, seeds, new_operator, policy, folder: Pa
                   "asked_seconds": seconds, "time_log_seconds": log.seconds, "step_ms": steps,
                   "delay_ms_at_median_step": None if steps is None else 2 * one_way_steps(condition.delay_ms) * steps["p50"],
                   "stored": sum(a.episode is not None for a in done), "attempts": [a.as_json() for a in done]}
-        writer.close({"task": "place", "condition": condition.name, "attempted_seeds": [a.seed for a in done]})
+        writer.close({"task": "sort", "tray": TRAY, "condition": condition.name, "attempted_seeds": [a.seed for a in done]})
         (folder / BLOCK_FILE).write_text(json.dumps(result, indent=2) + "\n")
     return result
 
@@ -324,65 +348,74 @@ def run_block(env, condition: Condition, seeds, new_operator, policy, folder: Pa
 # ---- a scripted operator, for tests and dry runs -------------------------------------------------------------------------
 
 class ScriptedOperator:
-    """Places the cube through hand frames and keys, reading only the (late) picture. It exists to test the plumbing; how
+    """Sorts the cube through hand frames and keys, reading only the (late) picture. It exists to test the plumbing; how
     well or fast it does says nothing about a person.
 
     It nudges a virtual hand towards the next waypoint by a small share of the error it sees, so it stays stable at 400 ms."""
 
-    GAIN, MAX_NUDGE, CARRY_Z = 0.05, 0.012, 0.11
+    GAIN, MAX_NUDGE, KEY_STEPS, PATIENCE = 0.05, 0.012, 30, 450  # KEY_STEPS: the gripper's travel plus the longest link
 
     def __init__(self, take_over_after: int | None = None, deadline: float | None = None, clock=time.monotonic) -> None:
-        self._config, self._after = TeleopConfig(), take_over_after
-        self._deadline, self._clock = deadline, clock
-        self._hand, self._step, self._closed, self._phase, self._key_step = np.zeros(3), 0, False, "reach", -100
+        self._after, self._deadline, self._clock = take_over_after, deadline, clock
+        self._hand, self._step, self._closed, self._phase, self._key_step = np.zeros(3), 0, False, "hover", -100
+        self._pick = None
 
-    def _press(self) -> None:
-        self._closed, self._key_step = not self._closed, self._step
+    def _press(self, closed: bool) -> None:
+        self._closed, self._key_step = closed, self._step
 
     def _waypoint(self, seen: Picture) -> np.ndarray:
-        cube, target = seen.cube, np.array([*seen.target, seen.cube[2]])
-        held = seen.lift > 0.005 and seen.gripper_closed
-        settled = self._step - self._key_step > 45                # longer than the assist plus the longest link
-        place = grasp_point(target, GRASP_Z)
-        if self._phase == "reach":
-            above = grasp_point(cube, 0.09)
-            if held:
+        waited = self._step - self._key_step > self.KEY_STEPS
+        place = grasp_point([*seen.target, 0.0])
+        if self._phase == "hover":
+            if seen.gripper_closed and seen.lift > 0.03:         # taken over with the cube in the gripper
+                self._closed, self._phase = True, "carry"
+            elif seen.gripper_closed and waited:                 # taken over with a closed, empty gripper
+                self._press(False)
+            goal = grasp_point(seen.cube, HOVER_Z)
+            if not seen.gripper_closed and np.linalg.norm(seen.ee - goal) < 0.006:
+                self._phase = "down"
+            return goal
+        if self._phase == "down":
+            goal = grasp_point(seen.cube, GRASP_Z)
+            if np.linalg.norm(seen.ee[:2] - goal[:2]) < 0.008 and seen.ee[2] < goal[2] + 0.008:
+                self._pick, self._phase = goal, "close"
+                self._press(True)
+            return goal
+        if self._phase == "close":
+            if waited:
+                self._phase = "lift"
+            return self._pick
+        if self._phase == "lift":
+            goal = np.array([*self._pick[:2], HOVER_Z])
+            if np.linalg.norm(seen.ee - goal) < 0.015:
                 self._phase = "carry"
-            elif self._closed and settled:                       # the grasp has finished, or the hand closed on nothing
-                if seen.info.get("holding") or seen.gripper_closed:
-                    self._phase = "carry"
-            elif not self._closed and settled and np.linalg.norm(seen.ee[:2] - above[:2]) < 0.02 and seen.ee[2] < 0.11:
-                self._press()
-            return above
+            return goal
         if self._phase == "carry":
-            if np.linalg.norm(seen.ee[:2] - place[:2]) < 0.006:
+            goal = np.array([*place[:2], HOVER_Z])
+            if np.linalg.norm(seen.ee - goal) < 0.012:
                 self._phase = "lower"
-            up = seen.ee[2] > 0.08
-            return np.array([*(place[:2] if up else seen.ee[:2]), self.CARRY_Z])
+            return goal
         if self._phase == "lower":
-            if seen.ee[2] < GRASP_Z + 0.006:
+            if seen.lift < 0.006:                                # it stands on the tray's floor
                 self._phase = "leave"
-                self._closed, self._key_step = False, self._step
+                self._press(False)
             return place
-        return np.array([place[0], place[1], self.CARRY_Z]) if self._step - self._key_step > 12 else seen.ee
+        return np.array([*place[:2], HOVER_Z]) if waited else seen.ee
 
     def __call__(self, seen: Picture) -> Command | None:
         if self._deadline is not None and self._clock() >= self._deadline:
             return None
         taking = self._after is None or self._step >= self._after
-        assisting = seen.info.get("assist") == "active"
-        if seen.info.get("holding") and not self._closed and self._phase in ("reach", "carry"):
-            self._closed = True                                   # as the window does: show the held gripper as closed
-        if taking and seen.driver == "operator" and not assisting:
+        if taking and seen.driver == "operator":
             error = self._waypoint(seen) - seen.ee
             self._hand += np.clip(self.GAIN * error, -self.MAX_NUDGE, self.MAX_NUDGE)
         dx, dy, dz = self._hand
         image = np.full((21, 3), 0.5)
-        image[:, 0] += dy / self._config.gain_y
-        image[:, 1] -= dz / self._config.gain_z
+        image[:, 0] += dy / HAND_CONFIG.gain_y
+        image[:, 1] -= dz / HAND_CONFIG.gain_z
         frame = HandFrame(self._step * CONTROL_DT, image, None, taking, self._closed, float(dx))
         self._step += 1
-        return Command(frame, take_over=taking)
+        return Command(frame, take_over=taking, give_up=self._step > (self._after or 0) + self.PATIENCE)
 
 
 # ---- the webcam operator -------------------------------------------------------------------------------------------------
@@ -395,7 +428,7 @@ class PictureView:
         self._ee = np.zeros(3)
 
     def show(self, seen: Picture) -> None:
-        self.data.qpos[:], self.data.qvel[:], self.data.mocap_pos[:] = seen.qpos, seen.qvel, seen.mocap_pos
+        self.data.qpos[:], self.data.qvel[:] = seen.qpos, seen.qvel
         mujoco.mj_forward(self.model, self.data)
         self._ee = seen.ee
 
@@ -410,6 +443,7 @@ def apply_key(key: int, state: dict, method: str) -> bool:
     if ch == "t":
         if method == "takeovers" and not state["take_over"]:
             state["take_over"] = state["engaged"] = True
+            state["key_closed"] = False                          # a G pressed while watching does not close the gripper
     elif ch == "n":
         state["give_up"] = True
     elif ch != "r":
@@ -426,16 +460,15 @@ def _lines(seen: Picture, state: dict, condition: Condition, left: float | None)
     return [who, f"{condition.method}, {condition.delay_ms} ms added", *([] if left is None else [f"{max(left, 0) / 60:.1f} min left"]),
             "clutch ENGAGED (SPACE releases)" if state["engaged"] else "clutch released: press SPACE",
             f"gripper {'CLOSED' if state['key_closed'] else 'open'} (G)   forward {100 * state['forward']:+.1f} cm (W/S)",
-            f"assist {'ACTIVE' if assist == 'active' else 'ready: press G' if assist == 'ready' else '-'}",
-            "put the cube on the blue disc, let go, move away", "N gives up   Q quits the block"]
+            "near the cube: G closes" if assist == "ready" else "gripper closes only near the cube",
+            "green cube into the RIGHT tray, let go, move away", "N gives up   Q quits the block"]
 
 
 @contextmanager
-def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (640, 480)):
+def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1280, 960)):
     """Yields `new_operator(deadline)` for `run_block`, on the webcam, the hand tracker and one window."""
     import cv2
     from teleop_il import live
-    from teleop_il.display import Display
     with ExitStack() as cleanup:
         try:
             tracker = live.HandTracker(model_path=live.MODEL_PATH)
@@ -446,7 +479,7 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
         cleanup.callback(camera.close)
         live.plain_letter_keys()
         view = PictureView(model)
-        display = Display(view)
+        display = SortDisplay(view)
         cleanup.callback(display.close)
         cleanup.callback(cv2.destroyAllWindows)
         last_ms = -1
@@ -469,9 +502,9 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
                 live.sync_gripper_key(state, seen.info)
                 view.show(seen)
                 assist = seen.info.get("assist", "off")
-                banner = "PLACED!" if seen.placed else ""
+                banner = "SORTED!" if seen.sorted else ""
                 left = None if deadline is None else deadline - now
-                cv2.imshow("placing (Q quits)", display.compose(image if ok else None, _lines(seen, state, condition, left),
+                cv2.imshow("sorting (Q quits)", display.compose(image if ok else None, _lines(seen, state, condition, left),
                                                                 assist=assist, banner=banner))
                 if not apply_key(cv2.waitKey(1) & 0xFF, state, condition.method):
                     return None
@@ -505,17 +538,27 @@ def recorded_blocks(runs_dir: Path) -> dict[int, Path]:
 
 
 def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, record: dict) -> int:
-    from rll.policy_harness import _Policies, parse_policy
+    from rll.policy_harness import HarnessError, parse_policy
+    from rll.sort_harness import CHECKPOINT_KINDS, _need_both_cameras, server_command
     if condition.method == "takeovers":
         if not args.policy:
             raise ValueError("a takeovers block needs --policy, for example lerobot:CHECKPOINT_DIR")
-        parse_policy(args.policy)
-    env, policies = PlaceEnv(), _Policies()
+        try:
+            kind, rest = parse_policy(args.policy)
+        except HarnessError as error:
+            raise ValueError(str(error)) from None
+        if kind not in (*CHECKPOINT_KINDS, "pipe"):
+            raise ValueError(f"--policy must be a trained policy, not {args.policy!r}")
+    env, policy = SortEnv(), None
     try:
-        policy = policies.get(args.policy, "place", env) if condition.method == "takeovers" else None
-        if policy is not None and getattr(policy, "needs_image", False):    # load and warm up before the clock starts
+        if condition.method == "takeovers":                      # load and warm up before the clock starts
+            policy = PipePolicy(server_command(kind, rest, {}))
             policy.reset()
-            policy({**env.reset(seeds[0]), "image": env.render(), "sentence": TASKS["place"].sentences[0]})
+            try:
+                _need_both_cameras(policy.last_reply.get("cameras"))
+            except HarnessError as error:
+                raise ValueError(str(error)) from None
+            policy({**env.reset(seeds[0], tray=TRAY), "images": {c: env.render(c) for c in CAMERAS}, "sentence": SENTENCE})
         record = {**record, "policy": args.policy if policy is not None else None,
                   "command": ["env", "-u", "PYTHONPATH", "uv", "run", "python", "-m", "rll.takeover", *argv]}
         with ExitStack() as stack:
@@ -532,7 +575,8 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             print(f"recording {condition.name} to {folder}", flush=True)
             result = run_block(env, condition, seeds, new_operator, policy, folder, record=record, **limits, **options)
     finally:
-        policies.close()
+        if policy is not None:
+            policy.close()
     log = result["time_log_seconds"]
     print(f"{'done' if result['complete'] else 'STOPPED EARLY'}: {result['stored']} episodes stored from "
           f"{len(result['attempts'])} attempts in {result['seconds'] / 60:.1f} min ("
@@ -561,7 +605,7 @@ def main(argv=None) -> int:
     shared.add_argument("--policy", default=None, help="the starting policy of a takeovers block, e.g. lerobot:CHECKPOINT_DIR")
     shared.add_argument("--runs-dir", type=Path, default=Path("runs"))
     shared.add_argument("--camera-device", type=int, default=0, help="webcam number, /dev/videoN")
-    shared.add_argument("--camera-size", default="640x480")
+    shared.add_argument("--camera-size", default="1280x960")
     shared.add_argument("--dry-run", action="store_true", help="a scripted operator instead of the webcam; never study data")
     record = sub.add_parser("record", parents=[shared], help="record one block of the plan")
     record.add_argument("--block", type=int, required=True)

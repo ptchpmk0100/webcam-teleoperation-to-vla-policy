@@ -17,8 +17,16 @@ from pathlib import Path
 
 import numpy as np
 
-from rll.seeds import DELAY_DEV_SEEDS
-from rll.takeover import BLOCK_FILE, CONDITIONS, MAX_STEPS, PILOT_ATTEMPTS, Condition
+from rll.policy_harness import HarnessError
+from rll.sort_harness import CAMERAS, SEED_BLOCKS, check_result
+from rll.takeover import (
+    BLOCK_FILE,
+    CONDITIONS,
+    MAX_STEPS,
+    PILOT_ATTEMPTS,
+    TRAY,
+    Condition,
+)
 
 TRAINING_SEEDS = tuple(range(5))
 CHANGE_BAR = 20.0                            # points
@@ -52,40 +60,40 @@ def _pilot_cells(folders) -> dict[str, dict]:
 
 
 def pilot_gates(cells: dict[str, dict], start_successes: int, start_n: int) -> list[tuple[bool, str]]:
-    def placed(name):
-        return [a["steps"] * STEP_SECONDS for a in cells[name]["attempts"] if a["outcome"] == "placed"]
+    def sorted_seconds(name):
+        return [a["steps"] * STEP_SECONDS for a in cells[name]["attempts"] if a["outcome"] == "sorted"]
 
-    direct, late = placed("demos-0"), placed("demos-400")
+    direct, late = sorted_seconds("demos-0"), sorted_seconds("demos-400")
     slower = float(np.median(late) / np.median(direct) - 1) if direct and late else math.nan
     fewer = len(direct) - len(late)
     runs = cells["takeovers-0"]["attempts"]
     alone = sum(a["outcome"] == "policy alone" for a in runs)
-    rescued = len(placed("takeovers-0"))
+    rescued = len(sorted_seconds("takeovers-0"))
     failing = len(runs) - alone
     score = 100 * start_successes / start_n
     return [
-        (len(direct) >= 6, f"webcam placing at 0 ms: {len(direct)} of 10 (at least 6)"),
-        (slower >= 0.25 or fewer >= 3, f"400 ms against 0 ms: median time {100 * slower:+.0f}% (at least +25%), {fewer} fewer placed (or at least 3)"),
-        (rescued >= min(5, failing), (f"takeovers at 0 ms: {rescued} of {failing} runs the policy did not finish were placed "
-                                     f"(at least 5, or all if fewer); the policy finished {alone} alone")),
+        (len(direct) >= 4, f"webcam sorting at 0 ms: {len(direct)} of 10 (at least 4)"),
+        (slower >= 0.25 or fewer >= 3, f"400 ms against 0 ms: median time {100 * slower:+.0f}% (at least +25%), {fewer} fewer sorted (or at least 3)"),
+        (2 * rescued >= failing, (f"takeovers at 0 ms: {rescued} of {failing} runs the policy did not finish were sorted "
+                                     f"(at least half); the policy finished {alone} alone")),
         (30 <= score <= 70, f"starting policy at {MAX_STEPS} steps: {start_successes}/{start_n} (30 to 70 of 100)")]
 
 
 # ---- main ----------------------------------------------------------------------------------------------------------------
 
-def read_score(path: Path, seeds=DELAY_DEV_SEEDS) -> np.ndarray:
-    """One run's success per test layout, from a `rll.policy_harness` result."""
+def read_score(path: Path, block: str = "delay-dev") -> np.ndarray:
+    """One policy's success per test layout, from a passed `rll.sort_harness` result on the study's tray."""
     try:
         data = json.loads(Path(path).read_text())
-        cells, failed = data["cells"], set(data["cells"][0]["failed_seeds"])
-        ok = (data["passed"] is True and data["seed_block"] == "delay-dev" and data["max_steps"] == MAX_STEPS and len(cells) == 1
-              and cells[0]["task"] == "place" and cells[0]["n"] == len(seeds) and failed <= set(seeds)
-              and cells[0]["successes"] == len(seeds) - len(failed))
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+        check_result(data, SEED_BLOCKS, MAX_STEPS)
+        (row,) = data["trays"]
+        if data["seed_block"] != block or row["tray"] != TRAY or set((data["camera_map"] or {}).values()) != set(CAMERAS):
+            raise ReportError(f"{path} is not a score of a two-camera policy on the {TRAY} tray and the {block} seeds")
+        return np.array([e["success"] for e in row["episodes"]])
+    except (HarnessError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
+        if isinstance(error, ReportError):
+            raise
         raise ReportError(f"{path}: {type(error).__name__}: {error}") from error
-    if not ok:
-        raise ReportError(f"{path} is not a passed score of one placing policy on the {len(seeds)} delay-dev seeds at {MAX_STEPS} steps")
-    return np.array([seed not in failed for seed in seeds])
 
 
 def read_scores(folder: Path) -> dict[str, np.ndarray]:
@@ -127,24 +135,13 @@ def main_report(scores: dict[str, np.ndarray]) -> tuple[str, dict]:
     return "\n".join(lines), r
 
 
-def _start_score(path: Path) -> tuple[int, int]:
-    try:
-        data = json.loads(path.read_text())
-        cell = data["cells"][0]
-        if data["max_steps"] != MAX_STEPS or cell["task"] != "place" or not data["passed"] or data.get("diagnosis"):
-            raise ReportError(f"{path} is not a passed placing score at {MAX_STEPS} steps")
-        return int(cell["successes"]), int(cell["n"])
-    except (OSError, KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
-        raise ReportError(f"{path}: {type(error).__name__}: {error}") from error
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="rll.takeover_report", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     pilot = sub.add_parser("pilot")
     pilot.add_argument("folders", type=Path, nargs="+")
-    pilot.add_argument("--start-score", type=Path, required=True, help="result.json of the starting policy at 600 steps")
+    pilot.add_argument("--start-score", type=Path, required=True, help="result.json of the starting policy at 800 steps")
     final = sub.add_parser("main")
     final.add_argument("scores", type=Path)
     args = parser.parse_args(argv)
@@ -152,7 +149,8 @@ def main(argv=None) -> int:
         if args.command == "main":
             print(main_report(read_scores(args.scores))[0])
             return 0
-        gates = pilot_gates(_pilot_cells(args.folders), *_start_score(args.start_score))
+        start = read_score(args.start_score, "dev")
+        gates = pilot_gates(_pilot_cells(args.folders), int(start.sum()), len(start))
     except ReportError as error:
         print(f"FAIL: {error}")
         return 1

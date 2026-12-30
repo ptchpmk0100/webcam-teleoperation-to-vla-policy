@@ -6,15 +6,19 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from teleop_il.assist import AssistedTeleop
-from teleop_il.dataset import read_dataset
-from teleop_il.teleop import HandFrame, Teleop
+from teleop_il.dataset import DatasetWriter, read_dataset
+from teleop_il.evaluation import wilson_interval
+from teleop_il.teleop import HandFrame
 
-from rll import seeds, takeover, takeover_data, takeover_report
+from rll import seeds, takeover, takeover_data, takeover_report, task_sentences
 from rll.delay_link import DelayLine, one_way_steps
-from rll.place import PlaceEnv
-from rll.place_expert import PlaceExpert
+from rll.sort_expert import SortExpert
+from rll.sort_harness import SEED_BLOCKS, _confusion
+from rll.sort_scene import SortEnv, sentence_for
+from rll.sort_teleop import SortAssist, SortTeleop
 from rll.takeover import (
+    HAND_CONFIG,
+    TRAY,
     Command,
     Condition,
     ScriptedOperator,
@@ -28,14 +32,14 @@ SEED = seeds.DELAY_PILOT_SEEDS[0]
 
 @pytest.fixture(scope="module")
 def env():
-    return PlaceEnv()
+    return SortEnv()
 
 
 class Stuck:
     """A policy that follows the expert for `steps` steps, then stops moving: it always needs a takeover."""
 
     def __init__(self, steps: int) -> None:
-        self._expert, self._limit = PlaceExpert(), steps
+        self._expert, self._limit = SortExpert(), steps
 
     def reset(self) -> None:
         self._expert.reset()
@@ -81,19 +85,22 @@ def test_picture_and_command_are_each_late_by_half_the_round_trip(env, delay_ms)
     attempt = run_attempt(env, SEED, Condition("demos", delay_ms), operator, None, TimeLog())
     late = delay_ms // 100
     assert attempt.outcome == "cut off" and attempt.takeover_step == late       # the first command arrives after `late` steps
-    # The same commands, `late` steps later, on a bare foundation loop: the arm must do exactly the same.
-    env.reset(SEED)
-    direct, path = AssistedTeleop(Teleop(), ee=env.ee_position, cube=env.cube_position), []
+    # The same commands, `late` steps later, on a bare sorting loop: the arm must do exactly the same.
+    env.reset(SEED, tray=TRAY)
+    teleop, gate, path = SortTeleop(HAND_CONFIG), SortAssist(), []
     for step in range(60):
         path.append(env.data.qpos.copy())
-        env.step(direct.update(_hand(step - late)).joint_targets if step >= late else env.data.ctrl.copy())
+        action = env.data.ctrl.copy()
+        if step >= late:
+            action = gate.update(teleop.update(_hand(step - late)), ee=env.ee_position(), cube=env.cube_position()).joint_targets
+        env.step(action)
     for step in range(late, 60):
         np.testing.assert_array_equal(seen[step].qpos, path[step - late])       # and the picture shows it `late` steps later
 
 
 # ---- the handover --------------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("after", [5, 120])                                      # approaching; carrying the cube
+@pytest.mark.parametrize("after", [20, 170])                                      # approaching; carrying the cube
 def test_the_arm_does_not_jump_at_a_takeover_and_a_held_cube_stays_held(env, after):
     targets = []
     real = env.step
@@ -116,18 +123,18 @@ def test_the_arm_does_not_jump_at_a_takeover_and_a_held_cube_stays_held(env, aft
         del env.step
     jump = np.abs(targets[after][:5] - targets[after - 1][:5]).max()
     assert jump < 0.02                                                           # rad; the hand is still
-    if after == 120:
+    if after == 170:
         assert env.lift_height() > 0.03 and targets[-1][5] == pytest.approx(takeover.GRIPPER_CLOSED)
 
 
 def test_taking_over_outside_the_hand_box_does_not_pull_the_arm_into_it(env):
-    env.reset(SEED)
+    env.reset(SEED, tray=TRAY)
     joints = env.data.ctrl.copy()
-    joints[1:3] += (-0.8, 1.0)                                                   # folded back: closer to the base than the box
-    teleop = takeover.PlacingTeleop()
+    joints[1:3] += (-0.2, 0.7)                                                   # lower than the box
+    teleop = takeover.TrayTeleop(HAND_CONFIG)
     teleop.resume_from(joints)
     start = teleop._target.copy()
-    assert start[0] < Teleop()._cfg.low[0]
+    assert start[2] < HAND_CONFIG.low[2]
     for step in range(5):
         out = teleop.update(HandFrame(step * 0.05, np.full((21, 3), 0.5), None, True))
     np.testing.assert_allclose(out.info["target"], start, atol=1e-6)
@@ -139,19 +146,19 @@ def test_taking_over_outside_the_hand_box_does_not_pull_the_arm_into_it(env):
 def test_a_stored_episode_is_the_operators_part_only_and_replays(env, condition):
     takeovers, late = condition.method == "takeovers", condition.delay_ms // 100
     attempt = run_attempt(env, SEED, condition, ScriptedOperator(40 if takeovers else None), Stuck(20), TimeLog())
-    assert attempt.outcome == "placed"
+    assert attempt.outcome == "sorted"
     episode = attempt.episode
     assert attempt.takeover_step == (40 + late if takeovers else late)
     assert episode.steps == attempt.steps - attempt.takeover_step
     assert episode.time[0] == 0 and episode.initial_state["time"] == 0 and not episode.initial_state["succeeded"]
     np.testing.assert_array_equal(episode.qpos[0], episode.initial_state["qpos"])
-    assert takeover_data.replays(PlaceEnv(), episode)
-    assert not takeover_data.replays(PlaceEnv(), replace(episode, joint_targets=episode.joint_targets[:-30]))
+    assert takeover_data.replays(SortEnv(), episode)
+    assert not takeover_data.replays(SortEnv(), replace(episode, joint_targets=episode.joint_targets[:-30]))
 
 
-def test_a_policy_that_places_the_cube_alone_stores_nothing_and_counts_as_watching(env):
+def test_a_policy_that_sorts_the_cube_alone_stores_nothing_and_counts_as_watching(env):
     log = TimeLog()
-    attempt = run_attempt(env, SEED, Condition("takeovers", 200), ScriptedOperator(10_000), PlaceExpert(), log)
+    attempt = run_attempt(env, SEED, Condition("takeovers", 200), ScriptedOperator(10_000), SortExpert(), log)
     assert attempt.outcome == "policy alone" and attempt.episode is None
     assert log.seconds["driving"] == 0 and log.seconds["watching"] > 0
 
@@ -201,7 +208,7 @@ def test_a_block_ends_at_its_time_drops_the_cut_attempt_and_its_time_log_adds_up
     assert sum(result["time_log_seconds"].values()) == pytest.approx(result["seconds"])
     assert all(result["time_log_seconds"][phase] > 0 for phase in takeover.PHASES)
     outcomes = [a["outcome"] for a in result["attempts"]]
-    assert outcomes[-1] == "cut off" and set(outcomes[:-1]) == {"placed"}
+    assert outcomes[-1] == "cut off" and set(outcomes[:-1]) == {"sorted"}
     data = read_dataset(tmp_path / "b" / "dataset")
     assert len(data.episodes) == result["stored"] == len(outcomes) - 1
     assert json.loads((tmp_path / "b" / "block.json").read_text()) == json.loads(json.dumps(result))
@@ -279,14 +286,13 @@ def test_takeover_and_give_up_keys_and_the_foundations_keys():
 
 
 def test_the_window_draws_the_late_picture_not_the_arm_as_it_is_now(env):
-    env.reset(SEED)
+    env.reset(SEED, tray=TRAY)
     old = takeover._picture(env, "nobody", {})
     for _ in range(20):
         env.step(env.data.ctrl + 0.3)
     view = takeover.PictureView(env.model)
     view.show(old)
     np.testing.assert_array_equal(view.data.qpos, old.qpos)
-    np.testing.assert_array_equal(view.data.mocap_pos, old.mocap_pos)
     assert not np.allclose(view.ee_position(), env.ee_position())
 
 
@@ -325,29 +331,46 @@ def test_the_webcam_window_drives_a_takeover_with_the_keys(env, tmp_path, monkey
     assert not np.array_equal(shown[0], shown[20])
 
 
+def _scripted_run(env, folder, episodes):
+    """A small run in the shape of `rll.sort_demos`: a dataset and the sentence of every episode."""
+    writer, labels = DatasetWriter(folder / "dataset"), []
+    for index, (seed, tray) in enumerate(episodes):
+        obs, expert, rows = env.reset(seed, tray=tray), SortExpert(), []
+        start = takeover._start_state(env)
+        while not env.success():
+            action = expert(obs)
+            rows.append((env.data.qpos.copy(), env.data.qvel.copy(), action, env.cube_pose(), False, False))
+            obs = env.step(action)
+        writer.add(takeover._episode(seed, start, rows, False, 0, "expert"))
+        labels.append({"file": f"episode_{index:05d}.npz", "seed": seed, "sentence": sentence_for(tray)})
+    writer.close({"task": "sort"})
+    (folder / "tasks.json").write_text(json.dumps({"episodes": labels}))
+
+
 # ---- one dataset per condition -------------------------------------------------------------------------------------------
 
 def test_build_merges_the_three_blocks_of_each_condition_after_the_starting_demos(env, tmp_path):
-    from teleop_il.dataset import DatasetWriter, record_episode
-    writer = DatasetWriter(tmp_path / "start")
-    writer.add(record_episode(env, PlaceExpert(), 5000, "expert"))
-    writer.close({"task": "place"})
+    _scripted_run(env, tmp_path / "start", [(5_100, "left"), (5_101, "right")])
     runs = tmp_path / "runs"
     blocks = takeover.plan()
     for b in blocks[:-1]:
-        _block(env, runs / f"s-delay-block-{b.number:02d}", b.condition, 14, {"block": b.number, "round": b.round}, b.seeds)
+        _block(env, runs / f"s-delay-block-{b.number:02d}", b.condition, 100, {"block": b.number, "round": b.round}, b.seeds)
     with pytest.raises(ValueError, match="first block 18"):
         takeover_data.build(tmp_path / "start", runs)
     b = blocks[-1]
-    _block(env, runs / f"s-delay-block-{b.number:02d}", b.condition, 14, {"block": b.number, "round": b.round}, b.seeds)
+    _block(env, runs / f"s-delay-block-{b.number:02d}", b.condition, 100, {"block": b.number, "round": b.round}, b.seeds)
     out = takeover_data.build(tmp_path / "start", runs)
     record = json.loads((out / "datasets.json").read_text())
     for condition in takeover.CONDITIONS:
         data = read_dataset(out / condition.name / "dataset")
-        assert data.episodes[0].source == "expert"
+        assert (data.episodes[0].source, data.episodes[0].seed) == ("expert", 5_101)     # the left-tray one is left out
         assert len(data.episodes) == 1 + record["conditions"][condition.name]["operator_episodes"] >= 4
         rounds = [(e.seed - 8_200) // 200 for e in data.episodes[1:]]
         assert rounds == sorted(rounds) and set(rounds) == {0, 1, 2}
+    dataset = out / "takeovers-400" / "dataset"
+    assert task_sentences.check(takeover_data.label(dataset, tmp_path / "labels") / "tasks.json") == 0
+    with pytest.raises(ValueError, match="do not end in the right tray"):
+        takeover_data.label(tmp_path / "start" / "dataset", tmp_path / "labels")
 
 
 # ---- reading the bars ----------------------------------------------------------------------------------------------------
@@ -376,15 +399,35 @@ def test_no_change_of_the_gap_almost_never_meets_the_bar():
     assert inside > 0.9                                                          # nominal 0.95
 
 
+def _result(run, block="delay-dev") -> dict:
+    """A `rll.sort_harness` result with the given success per layout."""
+    layouts = [int(x) for x in SEED_BLOCKS[block]]
+    won = [bool(x) for x in run]
+    row = {"tray": TRAY, "sentence": sentence_for(TRAY), "n": len(won), "successes": sum(won),
+           "ci": list(wilson_interval(sum(won), len(won))), "latency_ms": {"p50": 1.0, "p95": 2.0},
+           "null": {"n": len(won), "do_nothing": 0, "random": 0},
+           "episodes": [{"seed": s, "success": w, "ended": TRAY if w else "none"} for s, w in zip(layouts, won, strict=True)]}
+    return {"task": "sort", "policy": "pipe:server", "seed_block": block, "seeds": layouts, "checkpoint": None, "trial": None,
+            "max_steps": takeover.MAX_STEPS, "camera_map": {"a": "front", "b": "wrist"}, "trays": [row],
+            "confusion": _confusion([row]), "null_problems": [], "passed": True}
+
+
 def _write_scores(folder, scores):
     for name, runs in scores.items():
         for seed, run in enumerate(runs):
-            failed = [int(s) for s, ok in zip(seeds.DELAY_DEV_SEEDS, run, strict=True) if not ok]
             path = folder / f"{name}-seed{seed}"
             path.mkdir(parents=True)
-            (path / "result.json").write_text(json.dumps({
-                "passed": True, "seed_block": "delay-dev", "max_steps": 600,
-                "cells": [{"task": "place", "n": 200, "successes": 200 - len(failed), "failed_seeds": failed}]}))
+            (path / "result.json").write_text(json.dumps(_result(run)))
+
+
+@pytest.mark.parametrize("change", [{"max_steps": 400}, {"seed_block": "dev"}, {"camera_map": {"a": "front"}}, {"passed": False}])
+def test_a_score_made_another_way_is_refused(tmp_path, change):
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps(_result(np.ones(200, bool))))
+    assert takeover_report.read_score(path).sum() == 200
+    path.write_text(json.dumps({**_result(np.ones(200, bool)), **change}))
+    with pytest.raises(takeover_report.ReportError):
+        takeover_report.read_score(path)
 
 
 def test_main_report_command_reads_the_kaggle_folder_and_refuses_a_missing_run(tmp_path, capsys):
@@ -402,13 +445,16 @@ def _pilot(outcomes: list[tuple[str, int]]) -> dict:
 
 
 def test_pilot_gates_follow_the_written_bars():
-    good = {"demos-0": _pilot([("placed", 200)] * 6 + [("time limit", 600)] * 4),
-            "demos-400": _pilot([("placed", 250)] * 6 + [("time limit", 600)] * 4),
-            "takeovers-0": _pilot([("policy alone", 200)] * 6 + [("placed", 300)] * 4)}
-    assert all(ok for ok, _ in takeover_report.pilot_gates(good, 52, 100))
-    same_speed = {**good, "demos-400": _pilot([("placed", 249)] * 6 + [("time limit", 600)] * 4)}
-    assert [ok for ok, _ in takeover_report.pilot_gates(same_speed, 52, 100)] == [True, False, True, True]
-    one_lost = {**good, "takeovers-0": _pilot([("policy alone", 200)] * 6 + [("placed", 300)] * 3 + [("gave up", 90)])}
-    assert [ok for ok, _ in takeover_report.pilot_gates(one_lost, 71, 100)] == [True, True, False, False]
-    never = {**good, "demos-400": _pilot([("time limit", 600)] * 10)}
-    assert takeover_report.pilot_gates(never, 30, 100)[1][0]                      # no success at all is "fewer", not an error
+    good = {"demos-0": _pilot([("sorted", 200)] * 4 + [("time limit", 800)] * 6),
+            "demos-400": _pilot([("sorted", 250)] * 4 + [("time limit", 800)] * 6),
+            "takeovers-0": _pilot([("policy alone", 200)] * 4 + [("sorted", 300)] * 3 + [("gave up", 90)] * 3)}
+
+    def gates(cells, start=55):
+        return [ok for ok, _ in takeover_report.pilot_gates(cells, start, 100)]
+
+    assert gates(good) == [True] * 4
+    assert gates({**good, "demos-400": _pilot([("sorted", 249)] * 4 + [("time limit", 800)] * 6)}) == [True, False, True, True]
+    one_lost = {**good, "takeovers-0": _pilot([("policy alone", 200)] * 4 + [("sorted", 300)] * 2 + [("gave up", 90)] * 4)}
+    assert gates(one_lost, 71) == [True, True, False, False]
+    assert gates({**good, "demos-0": _pilot([("sorted", 200)] * 3 + [("time limit", 800)] * 7)})[0] is False
+    assert gates({**good, "demos-400": _pilot([("time limit", 800)] * 10)}, 30)[1]   # no success at all is "fewer", not an error

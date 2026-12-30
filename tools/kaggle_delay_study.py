@@ -2,7 +2,7 @@
 
   bundle   on the computer: a zip with the code, the simulator model and either the starting checkpoint (pilot) or the six
            condition datasets of `rll.takeover_data build` (main study)
-  start    on Kaggle: score the starting checkpoint at 600 steps on the development seeds (a pilot gate)
+  start    on Kaggle: score the starting checkpoint at 800 steps on the development seeds (a pilot gate)
   run      on Kaggle: for every condition and training seed, train ACT and score it on the 200 delay-study seeds
 
 `run` renders the images itself, uses every GPU of the session, starts no job that would not finish before `--hours`, and skips jobs whose
@@ -27,7 +27,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONDITIONS = tuple(f"{method}-{ms}" for method in ("demos", "takeovers") for ms in (0, 200, 400))
 TRAINING_SEEDS = tuple(range(5))
-STEPS, BATCH_SIZE, MAX_STEPS, HOLD_OUT = 20_000, 8, 600, 2      # the recipe of the starting policy; 600 steps is 30 s
+STEPS, BATCH_SIZE, MAX_STEPS = 20_000, 8, 800      # 800 control steps is 40 s
+TASK = "sort-right"
 CODE = ("src", "tools", "pyproject.toml", "uv.lock", "LICENSE", "README.md", "vendor/teleop-il/src",
         "vendor/teleop-il/pyproject.toml", "vendor/teleop-il/README.md", "vendor/teleop-il/assets/mujoco_menagerie/robotstudio_so101")
 SKIP = {"__pycache__", ".venv", ".git"}
@@ -104,20 +105,17 @@ def prepare(condition: str, work: Path, sim: str) -> Path:
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
     source, log = ROOT / "conditions" / condition / "dataset", folder / "log.txt"
-    _call([sim, "-m", "rll.place_render", str(source), "--runs-dir", str(folder)], log)
-    images = _only(folder, "*-place-images")
-    _call([sim, "-m", "rll.task_sentences", "label", str(source), "--task", "place", "--hold-out", str(HOLD_OUT), "--runs-dir", str(folder)], log)
-    tasks = _only(folder, "*-task-sentences") / "tasks.json"
-    _call([sim, "-m", "rll.lerobot_export", "export", str(source), str(tasks), "--images", str(images), "--runs-dir", str(folder)], log)
-    shutil.rmtree(images)
+    _call([sim, "-m", "rll.takeover_data", "label", str(source), "--runs-dir", str(folder)], log)
+    tasks = _only(folder, "*-delay-labels") / "tasks.json"
+    _call([sim, "-m", "rll.lerobot_export", "export", str(source), str(tasks), "--runs-dir", str(folder)], log)
     return _only(folder, "*-lerobot-export") / "dataset"
 
 
 def score(checkpoint: Path, seeds: str, out: Path, sim: str, device: str, max_steps: int = MAX_STEPS) -> dict:
-    server = shlex.join([sys.executable, str(ROOT / "tools" / "lerobot_policy_server.py"), "--checkpoint", str(checkpoint), "--device", device])
-    _call([sim, "-m", "rll.policy_harness", "score", "--policy", f"pipe:{server}", "--task", "place", "--seeds", seeds,
+    server = shlex.join([sys.executable, str(ROOT / "tools" / "lerobot_policy_server.py"), "--checkpoint", str(checkpoint), "--device", device, "--cameras", "front,wrist"])
+    _call([sim, "-m", "rll.sort_harness", "score", "--policy", f"pipe:{server}", "--tray", "right", "--seeds", seeds,
            "--max-steps", str(max_steps), "--runs-dir", str(out / "score")], out / "score.log")
-    return json.loads((_only(out / "score", "*-policy-harness") / "result.json").read_text())
+    return json.loads((_only(out / "score", "*-sort-harness") / "result.json").read_text())
 
 
 def one(condition: str, seed: int, data: Path, out: Path, sim: str, *, device: str = "cuda", steps: int = STEPS,
@@ -132,16 +130,16 @@ def one(condition: str, seed: int, data: Path, out: Path, sim: str, *, device: s
         raise Bad(f"{folder} already exists; results are never overwritten")
     folder.mkdir(parents=True)
     episodes = json.loads((data / "meta" / "info.json").read_text())["total_episodes"]
-    if colab_train.run_training("place", episodes, data, folder, steps=steps, batch_size=batch_size, seed=seed) != 0:
-        raise Bad(f"training {folder.name} failed; see {folder / f'place_act_{episodes}.log'}")
-    last = folder / f"place_act_{episodes}-train" / "checkpoints" / f"{steps:06d}"
+    if colab_train.run_training(TASK, episodes, data, folder, steps=steps, batch_size=batch_size, seed=seed) != 0:
+        raise Bad(f"training {folder.name} failed; see {folder / f'{TASK}_act_{episodes}.log'}")
+    last = folder / f"{TASK}_act_{episodes}-train" / "checkpoints" / f"{steps:06d}"
     shutil.rmtree(last / "training_state", ignore_errors=True)            # optimizer state: two thirds of the disk space
     result = score(last / "pretrained_model", seeds, folder, sim, device, max_steps)
     result["delay_study"] = {"condition": condition, "training_seed": seed, "episodes": episodes, "steps": steps, "batch_size": batch_size,
                              "renderer": os.environ.get("MUJOCO_GL"), "seconds": time.time() - started}
     (folder / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-    cell = result["cells"][0]
-    print(f"RESULT {folder.name}: {cell['successes']}/{cell['n']} placed, {episodes} episodes, {(time.time() - started) / 60:.0f} min", flush=True)
+    cell = result["trays"][0]
+    print(f"RESULT {folder.name}: {cell['successes']}/{cell['n']} sorted, {episodes} episodes, {(time.time() - started) / 60:.0f} min", flush=True)
 
 
 def jobs(done: list[Path]) -> list[tuple[str, int]]:
@@ -155,10 +153,10 @@ def run(out: Path, work: Path, sim: str, done: list[Path], gpus: int, hours: flo
     if not todo:
         print("nothing left to do: all runs are scored")
         return 0
-    print(f"{len(todo)} of {len(CONDITIONS) * len(TRAINING_SEEDS)} runs left; preparing the images", flush=True)
-    with ThreadPoolExecutor(3) as pool:
-        data = dict(zip(CONDITIONS, pool.map(lambda c: prepare(c, work, sim), CONDITIONS), strict=True))
-    print(f"images ready after {(time.time() - began) / 60:.0f} min", flush=True)
+    print(f"{len(todo)} of {len(CONDITIONS) * len(TRAINING_SEEDS)} runs left", flush=True)
+    # Rendering a condition takes long, so a run starts as soon as its own images are there and the rest follow meanwhile.
+    pool = ThreadPoolExecutor(3)
+    data = {c: pool.submit(prepare, c, work, sim) for c in dict.fromkeys(condition for condition, _ in todo)}
     waiting, timed, failures = queue.SimpleQueue(), [], []            # list.append is safe between threads
     for job in todo:
         waiting.put(job)
@@ -171,9 +169,15 @@ def run(out: Path, work: Path, sim: str, done: list[Path], gpus: int, hours: flo
                 condition, seed = waiting.get_nowait()
             except queue.Empty:
                 return
+            try:
+                folder = data[condition].result()
+            except Exception as problem:  # noqa: BLE001  a thread must report its failure, not die with it
+                print(f"FAIL: images of {condition}: {problem}", flush=True)
+                failures.append(f"{condition}-seed{seed}")
+                return
             started = time.time()
             command = [sys.executable, str(Path(__file__).resolve()), "one", "--condition", condition, "--seed", str(seed),
-                       "--data", str(data[condition]), "--out", str(out), "--sim-python", sim]
+                       "--data", str(folder), "--out", str(out), "--sim-python", sim]
             env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)}
             code = subprocess.run(command, env=env, check=False).returncode
             if code != 0:
@@ -186,6 +190,7 @@ def run(out: Path, work: Path, sim: str, done: list[Path], gpus: int, hours: flo
         thread.start()
     for thread in threads:
         thread.join()
+    pool.shutdown(cancel_futures=True)
     left = len(jobs([*done, out]))
     print(f"{'FAIL: ' + ', '.join(failures) if failures else 'OK'}; {left} runs left" + ("" if left else ": the study is complete"))
     return 1 if failures else 0
@@ -208,7 +213,7 @@ def main(argv=None) -> int:
     r.add_argument("--done", type=Path, action="append", default=[])
     r.add_argument("--gpus", type=int, default=1)
     r.add_argument("--hours", type=float, default=11.0, help="stop starting jobs that would end later than this")
-    r.add_argument("--first-job-hours", type=float, default=1.5, help="guess for one job until one has been timed")
+    r.add_argument("--first-job-hours", type=float, default=3.5, help="guess for one job until one has been timed")
     o.add_argument("--condition", choices=CONDITIONS, required=True)
     o.add_argument("--seed", type=int, choices=TRAINING_SEEDS, required=True)
     o.add_argument("--data", type=Path, required=True)
@@ -223,8 +228,8 @@ def main(argv=None) -> int:
         if args.command == "one":
             one(args.condition, args.seed, args.data, args.out, args.sim_python)
             return 0
-        cell = score(ROOT / "start_checkpoint", "dev", args.out, args.sim_python, "cuda")["cells"][0]
-        print(f"STARTING POLICY: {cell['successes']}/{cell['n']} placed at {MAX_STEPS} steps (gate: 30 to 70 of 100)")
+        cell = score(ROOT / "start_checkpoint", "dev", args.out, args.sim_python, "cuda")["trays"][0]
+        print(f"STARTING POLICY: {cell['successes']}/{cell['n']} sorted at {MAX_STEPS} steps (gate: 30 to 70 of 100)")
         return 0
     except (Bad, OSError, ValueError, KeyError) as problem:
         print(f"FAIL: {problem}")

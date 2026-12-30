@@ -40,6 +40,7 @@ from rll.gate import null_verdict
 from rll.pipe_policy import PipePolicy, PolicyServerError
 from rll.run_folder import new_run_folder
 from rll.seeds import (
+    DELAY_DEV_SEEDS,
     SORT_DEMO_SEEDS,
     SORT_DEV_SEEDS,
     SORT_HELD_OUT_SEEDS,
@@ -58,7 +59,8 @@ from rll.sort_scene import (
     sentence_for,
 )
 
-SEED_BLOCKS = {"dev": SORT_DEV_SEEDS, "tune": SORT_TUNE_SEEDS, "held-out": SORT_HELD_OUT_SEEDS, "video": VIDEO_SORT_SEEDS}
+SEED_BLOCKS = {"dev": SORT_DEV_SEEDS, "tune": SORT_TUNE_SEEDS, "held-out": SORT_HELD_OUT_SEEDS, "video": VIDEO_SORT_SEEDS,
+               "delay-dev": DELAY_DEV_SEEDS}
 DIAGNOSIS_BLOCK = "video"   # scored for its clips only: cannot pass, `check` refuses it
 ENDS = (*TRAYS, "none")
 SERVED_ENV = ("LEROBOT_FP32_EXPERT",)   # environment variables that change what the policy server loads; recorded in result.json
@@ -406,7 +408,7 @@ def _parser() -> argparse.ArgumentParser:
     score.add_argument("--policy", required=True,
                        help="do-nothing, random, expert, lerobot:DIR, lerobot-cuda:DIR or pipe:COMMAND")
     score.add_argument("--tray", default=None, help="score one tray (default: each of the three in turn)")
-    score.add_argument("--seeds", default="dev", help="dev (default), tune, held-out or video (clips only)")
+    score.add_argument("--seeds", default="dev", help="dev (default), tune, held-out, video (clips only) or delay-dev (the delay study)")
     score.add_argument("--checkpoint", default=None, help="the name of the checkpoint a held-out score belongs to")
     score.add_argument("--trial", type=int, default=None, metavar="N", help="first N seeds only; never passes")
     score.add_argument("--video", default="", help="comma-separated seeds to record for every tray")
@@ -416,6 +418,7 @@ def _parser() -> argparse.ArgumentParser:
     score.add_argument("--runs-dir", default="runs", help="parent of the new run folder (default: runs)")
     score.add_argument("--n-action-steps", type=int, default=None, help="lerobot only: actions executed per prediction")
     score.add_argument("--temporal-ensemble", type=float, default=None, help="lerobot only: ACT temporal ensemble")
+    score.add_argument("--max-steps", type=int, default=None, help="control steps per episode (default 400); the delay study uses 800")
     check = sub.add_parser("check", help="verify a result.json", allow_abbrev=False)
     check.add_argument("result", type=Path)
     return parser
@@ -426,7 +429,9 @@ def main(argv=None, *, seed_blocks=SEED_BLOCKS, env_factory=SortEnv, max_steps: 
     if args.command == "check":
         return _check(args.result, seed_blocks, max_steps)
     try:
-        return _run(args, argv, seed_blocks, env_factory, max_steps)
+        if args.max_steps is not None and args.max_steps < 1:
+            raise h.HarnessError("--max-steps must be positive")
+        return _run(args, argv, seed_blocks, env_factory, args.max_steps or max_steps)
     except (h.HarnessError, PolicyServerError) as err:
         print(f"FAIL: {err}")
         return 1

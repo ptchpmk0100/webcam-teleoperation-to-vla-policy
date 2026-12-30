@@ -423,13 +423,3 @@ def test_compare_table_refuses_a_diagnosis_run_the_harness_wrote(tmp_path, capsy
     done = subprocess.run([sys.executable, str(tool), str(folder)], capture_output=True, text=True, check=False)
     assert done.returncode == 1 and done.stdout.startswith("FAIL: ") and "diagnosis" in done.stdout
     assert "Traceback" not in done.stdout + done.stderr
-
-
-def test_max_steps_limits_the_episode_is_recorded_and_refuses_nonsense(tmp_path, capsys):
-    args = ["score", "--policy", "expert", "--task", "place", "--seeds", "list:5000,5001", "--runs-dir", str(tmp_path)]
-    assert h.main([*args, "--max-steps", "20"]) == 0
-    (folder,) = tmp_path.iterdir()
-    result = json.loads((folder / "result.json").read_text())
-    assert result["max_steps"] == 20 and result["cells"][0]["successes"] == 0 and result["cells"][0]["latency_ms"]["calls"] == 40
-    assert h.main([*args, "--max-steps", "0"]) == 1
-    assert "--max-steps is 1 to" in capsys.readouterr().out

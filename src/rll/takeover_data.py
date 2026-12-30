@@ -1,46 +1,69 @@
 """Recorded blocks of the delay study -> one training dataset per condition.
 
-  python -m rll.takeover_data check BLOCK_FOLDER...                replay every stored episode; exit 0 only if all place the cube
-  python -m rll.takeover_data build --start DATASET --runs-dir runs   merge each condition's three blocks after the starting demos
+  python -m rll.takeover_data check BLOCK_FOLDER...                  replay every stored episode; exit 0 only if all sort the cube
+  python -m rll.takeover_data build --start RUN --runs-dir runs      merge each condition's three blocks after the starting demos
+  python -m rll.takeover_data label DATASET --runs-dir DIR           tasks.json for `rll.lerobot_export`, where the dataset is now
 
-`check` puts the simulator in the stored start state, plays the stored joint targets and asks the simulator whether the cube is
-placed. `build` needs all 18 blocks of `rll.takeover plan`, complete and recorded by a person, and replays them first. It writes a
-NEW folder `<stamp>-delay-datasets` with `<condition>/dataset` (starting demos first, then rounds 1 to 3) and `datasets.json`.
+`check` puts the simulator in the stored start state, plays the stored joint targets and asks the simulator whether the cube is in
+the right tray. `build` needs all 18 blocks of `rll.takeover plan`, complete and recorded by a person, and replays them first. RUN is
+the folder of the scripted noisy demonstrations (`dataset/` and `tasks.json`); its right-tray episodes are taken. It writes a NEW
+folder `<stamp>-delay-datasets` with `<condition>/dataset` (starting demos first, then rounds 1 to 3) and `datasets.json`.
 The operator's part of a takeover is stored as an episode of its own, so the training reads it like any demonstration."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
+import time
 from pathlib import Path
 
-from teleop_il.dataset import DatasetError, merge_datasets, read_dataset
+from teleop_il.dataset import (
+    MANIFEST,
+    DatasetError,
+    DatasetWriter,
+    Episode,
+    read_dataset,
+)
 
-from rll.place import PlaceEnv
 from rll.run_folder import new_run_folder
-from rll.seeds import DELAY_OPERATOR_SEEDS, PLACE_DEMO_SEEDS
-from rll.takeover import BLOCK_FILE, CONDITIONS, plan, recorded_blocks
+from rll.seeds import (
+    DELAY_OPERATOR_SEEDS,
+    NOISY_SORT_DEMO_SEEDS,
+    NOISY_SORT_DEMO_SPARE_SEEDS,
+)
+from rll.sort_replay_check import _named_trays, _replay
+from rll.sort_scene import SortEnv
+from rll.takeover import BLOCK_FILE, CONDITIONS, SENTENCE, TRAY, plan, recorded_blocks
+from rll.task_sentences import FORMAT_VERSION, SIDECAR
+from rll.tasks import performs
 
 DATASETS_FILE = "datasets.json"
 
 
-def replays(env: PlaceEnv, episode) -> bool:
-    env.restore(episode.initial_state)
-    for action in episode.joint_targets:
-        env.step(action)
-    return bool(env.success())
+def replays(env: SortEnv, episode: Episode) -> bool:
+    return bool(_replay(env, episode, TRAY))
 
 
-def check(folder: Path, env: PlaceEnv | None = None) -> tuple[int, list[str]]:
-    """(episodes, files that do not place the cube when replayed) of `folder/dataset`."""
-    data, env = read_dataset(Path(folder) / "dataset"), env or PlaceEnv()
-    bad = []
-    for entry, episode in zip(data.manifest["episodes"], data.episodes, strict=True):
-        if "target" not in episode.initial_state:
-            raise DatasetError(f"{entry['file']}: the start state has no target, so this is not a placing episode")
-        if not replays(env, episode):
-            bad.append(entry["file"])
+def check(folder: Path, env: SortEnv | None = None) -> tuple[int, list[str]]:
+    """(episodes, files that do not sort the cube when replayed) of `folder/dataset`."""
+    data, env = read_dataset(Path(folder) / "dataset"), env or SortEnv()
+    if data.manifest.get("task") != "sort" or data.manifest.get("tray") != TRAY:
+        raise DatasetError(f"{folder} was not recorded on the {TRAY} tray of the sorting scene")
+    bad = [entry["file"] for entry, episode in zip(data.manifest["episodes"], data.episodes, strict=True)
+           if not replays(env, episode)]
     return len(data.episodes), bad
+
+
+def starting_demos(run: Path) -> list[Episode]:
+    """The scripted noisy demonstrations of the study's tray, in recorded order."""
+    data = read_dataset(Path(run) / "dataset")
+    trays = _named_trays(Path(run) / "dataset", data.manifest["episodes"])
+    episodes = [e for entry, e in zip(data.manifest["episodes"], data.episodes, strict=True) if trays.get(entry["file"]) == TRAY]
+    allowed = {*NOISY_SORT_DEMO_SEEDS, *NOISY_SORT_DEMO_SPARE_SEEDS}
+    if not episodes or not all(e.success and e.source == "expert" and e.seed in allowed for e in episodes):
+        raise ValueError(f"{run} is not a run of successful scripted noisy demonstrations for the {TRAY} tray")
+    return episodes
 
 
 def _block_folders(runs_dir: Path) -> dict[int, Path]:
@@ -58,27 +81,46 @@ def _block_folders(runs_dir: Path) -> dict[int, Path]:
 
 def build(start: Path, runs_dir: Path) -> Path:
     folders = _block_folders(runs_dir)
-    demos = read_dataset(start)
-    seeds = {e.seed for e in demos.episodes}
-    if not demos.episodes or not all(e.success for e in demos.episodes) or not seeds <= set(PLACE_DEMO_SEEDS):
-        raise ValueError(f"{start} is not a set of successful scripted placing demonstrations")
-    env, counts = PlaceEnv(), {}
+    demos = starting_demos(start)
+    env, recorded = SortEnv(), {}
     for number, folder in sorted(folders.items()):
         n, bad = check(folder, env)
         if bad:
             raise ValueError(f"block {number}: {len(bad)} of {n} episodes do not replay, first {bad[0]}")
-        if not {e.seed for e in read_dataset(folder / "dataset").episodes} <= set(DELAY_OPERATOR_SEEDS):
+        recorded[number] = read_dataset(folder / "dataset").episodes
+        if not {e.seed for e in recorded[number]} <= set(DELAY_OPERATOR_SEEDS):
             raise ValueError(f"block {number} holds seeds outside the operator's block")
-        counts[number] = n
     out = new_run_folder(runs_dir, "delay-datasets")
-    record = {"format_version": 1, "start": str(Path(start).resolve()), "start_episodes": len(demos.episodes), "conditions": {}}
+    record = {"format_version": 1, "start": str(Path(start).resolve()), "start_episodes": len(demos), "conditions": {}}
     for condition in CONDITIONS:
-        blocks = [b for b in plan() if b.condition == condition]
-        merge_datasets([start, *(folders[b.number] / "dataset" for b in blocks)], out / condition.name / "dataset")
-        record["conditions"][condition.name] = {
-            "blocks": [str(folders[b.number].resolve()) for b in blocks], "operator_episodes": sum(counts[b.number] for b in blocks)}
+        blocks = [b.number for b in plan() if b.condition == condition]
+        mine = [e for number in blocks for e in recorded[number]]
+        writer = DatasetWriter(out / condition.name / "dataset")
+        for episode in [*demos, *mine]:
+            writer.add(episode)
+        writer.close({"task": "sort", "tray": TRAY, "condition": condition.name})
+        record["conditions"][condition.name] = {"blocks": [str(folders[number].resolve()) for number in blocks],
+                                                "operator_episodes": len(mine), "operator_steps": sum(e.steps for e in mine)}
     (out / DATASETS_FILE).write_text(json.dumps(record, indent=2) + "\n")
     return out
+
+
+def label(dataset: Path, runs_dir: Path) -> Path:
+    """`tasks.json` naming the study's sentence for every episode of `dataset`. It holds the dataset's path, so it is written on
+    the machine that exports."""
+    dataset = Path(dataset).resolve()
+    data = read_dataset(dataset)
+    entries = data.manifest["episodes"]
+    wrong = [m["file"] for m, e in zip(entries, data.episodes, strict=True) if not performs("sort", e, SENTENCE)]
+    if wrong:
+        raise ValueError(f"{dataset}: {len(wrong)} episodes do not end in the {TRAY} tray, first {wrong[0]}")
+    folder = new_run_folder(runs_dir, "delay-labels")
+    (folder / SIDECAR).write_text(json.dumps({
+        "format_version": FORMAT_VERSION, "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "task": "sort",
+        "source": {"folder": str(dataset), "manifest_sha256": hashlib.sha256((dataset / MANIFEST).read_bytes()).hexdigest()},
+        "episodes": [{"file": m["file"], "sha256": m["sha256"], "seed": m["seed"], "task": "sort", "sentence": SENTENCE}
+                     for m in entries]}, indent=1) + "\n")
+    return folder
 
 
 def main(argv=None) -> int:
@@ -88,18 +130,24 @@ def main(argv=None) -> int:
     chk = sub.add_parser("check", help="replay the stored episodes of recorded blocks")
     chk.add_argument("blocks", type=Path, nargs="+")
     bld = sub.add_parser("build", help="one dataset per condition, from all 18 blocks")
-    bld.add_argument("--start", type=Path, required=True, help="the 100 scripted placing demonstrations (a dataset folder)")
+    bld.add_argument("--start", type=Path, required=True, help="run folder of the scripted noisy sorting demonstrations")
     bld.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    lab = sub.add_parser("label", help="write tasks.json for a dataset of the study")
+    lab.add_argument("dataset", type=Path)
+    lab.add_argument("--runs-dir", type=Path, default=Path("runs"))
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
             print(f"PASS: written to {build(args.start, args.runs_dir)}")
             return 0
+        if args.command == "label":
+            print(f"PASS: written to {label(args.dataset, args.runs_dir)}")
+            return 0
         failed = 0
         for folder in args.blocks:
             n, bad = check(folder)
             failed += len(bad)
-            print(f"{'FAIL' if bad else 'PASS'}: {folder}: {n - len(bad)} of {n} stored episodes place the cube when replayed"
+            print(f"{'FAIL' if bad else 'PASS'}: {folder}: {n - len(bad)} of {n} stored episodes sort the cube when replayed"
                   + (f"; not {', '.join(bad)}" if bad else ""))
         return 1 if failed else 0
     except (KeyError, OSError, TypeError, ValueError) as error:

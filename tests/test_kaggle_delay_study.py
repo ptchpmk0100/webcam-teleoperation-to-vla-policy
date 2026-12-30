@@ -105,6 +105,15 @@ def test_run_starts_nothing_that_would_outlast_the_session_and_stops_after_a_fai
     assert len(calls) == 1 and "FAIL: demos-0-seed0" in capsys.readouterr().out
 
 
+def test_images_that_cannot_be_made_fail_the_run_with_their_reason(tmp_path, fake_run, monkeypatch, capsys):
+    def broken(condition, work, sim):
+        raise tool.Bad("no renderer")
+
+    monkeypatch.setattr(tool, "prepare", broken)
+    assert tool.run(tmp_path / "out", tmp_path, "py", [], 2, 11, 1.5) == 1
+    assert fake_run[0] == [] and "no renderer" in capsys.readouterr().out
+
+
 def test_a_failing_command_ends_in_one_line_with_its_reason(tmp_path):
     with pytest.raises(tool.Bad, match="exit 3 .*the reason"):
         tool._call([sys.executable, "-c", "print('the reason'); raise SystemExit(3)"], tmp_path / "log")

@@ -1845,13 +1845,14 @@ A picture of the scene: `env -u PYTHONPATH MUJOCO_GL=egl uv run python scripts/s
 ## Delay study: demonstrations against takeovers (recording tool)
 
 A tool to compare two ways of spending operator time when the network is slow: driving the whole task (`demos`), or watching a trained policy and
-taking over when it fails (`takeovers`), at 0, 200 and 400 ms of added round trip. **No person has recorded with it yet and there is no result.** The rules and bars are in
-`docs/BARS.md` ("the delay study"), written before the first attempt.
+taking over when it fails (`takeovers`), at 0, 200 and 400 ms of added round trip. The task is the sorting scene: put the green cube in the **right** tray.
+**No counted recording exists yet and there is no result.** The rules and bars are in `docs/BARS.md` (the two "delay study" sections; the second one holds),
+written before any attempt that counts.
 
 Recording needs the webcam and runs on the operator's computer. Training and scoring run on Kaggle.
 
 ```
-export MUJOCO_GL=egl CK=<the place_act_100 pretrained_model folder>
+export MUJOCO_GL=egl CK=runs/20261213T001704Z-sort-act-right/sort-right_act-train/checkpoints/040000/pretrained_model   # run C: 55/100 at 400 steps
 R="env -u PYTHONPATH uv run python -m"
 $R rll.takeover plan                                                                     # the 18 blocks in their fixed order
 # pilot: warm up, then three cells of ten attempts
@@ -1864,16 +1865,17 @@ $R rll.takeover_report pilot runs/*-delay-pilot --start-score <result.json from 
 # main study, only if the pilot passes: blocks 1 to 18, 20 minutes each
 $R rll.takeover record --block 1 --policy lerobot:$CK
 $R rll.takeover_data check runs/*-delay-block-01                                         # replay what was stored
-$R rll.takeover_data build --start <the place-demos dataset>                             # all 18 blocks -> six datasets
+$R rll.takeover_data build --start runs/20261212T163458Z-sort-demos                       # all 18 blocks -> six datasets
 python3 tools/kaggle_delay_study.py bundle --datasets runs/<stamp>-delay-datasets --out main.zip
 $R rll.takeover_report main <the delay-study folder from Kaggle>
 ```
 
-Keys: T takes over, SPACE clutch, G gripper, W/S forward and back, N gives up, Q quits. T also engages the clutch. `--dry-run` replaces the webcam with a scripted operator.
+Keys: T takes over, SPACE clutch, G gripper, W/S forward and back, N gives up, Q quits. T also engages the clutch. The gripper closes only near the cube; the arm is never moved for you.
+The webcam picture is 1280x960 and the hand gain 1.5 times the sorting recorder's. `--dry-run` replaces the webcam with a scripted operator.
 
 **What is checked.** `env -u PYTHONPATH uv run pytest tests/test_takeover.py tests/test_kaggle_delay_study.py -q`: at 0 ms the arm moves exactly as on the direct link, and at 200 and 400 ms exactly
-the same but late; the arm does not jump at a takeover and a held cube stays held; every stored episode replays to a placed cube; the time log adds up to the block's length; the analysis finds a made-up 30-point change and rarely
-reports one that is not there. One tiny training run (2 episodes, 2 steps, on a CPU, with random instead of pretrained image weights) went through rendering, export, LeRobot training and scoring.
+the same but late; the arm does not jump at a takeover and a held cube stays held; every stored episode replays to a sorted cube; the time log adds up to the block's length; the analysis finds a made-up 30-point change and rarely
+reports one that is not there. One tiny training run on the tray scene (2 recorded episodes, 2 steps, on a CPU, with random instead of pretrained image weights) went through export, LeRobot training, and a 2-layout trial score with both cameras.
 
 **Limits.** The Kaggle notebook has not run on Kaggle. The scripted operator tests the plumbing and says nothing about a person. The actual delay is the number of steps times the measured step time, so a slow computer adds delay: `block.json` holds
 the measured step time (`step_ms`) and the delay it implies.

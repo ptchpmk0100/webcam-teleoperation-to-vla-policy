@@ -44,7 +44,7 @@ def _result(folder):
 
 
 def test_the_seed_blocks_are_the_sorting_blocks():
-    assert s.SEED_BLOCKS == {"dev": tuple(range(60_000, 60_100)), "tune": tuple(range(9_900, 10_000)),
+    assert {k: v for k, v in s.SEED_BLOCKS.items() if k != "delay-dev"} == {"dev": tuple(range(60_000, 60_100)), "tune": tuple(range(9_900, 10_000)),
                              "held-out": tuple(range(70_000, 70_100)), "video": tuple(range(80_000, 80_020))}
 
 
