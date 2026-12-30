@@ -8,10 +8,11 @@ import sys
 import time
 from pathlib import Path
 
+import mink
 import mujoco
 import numpy as np
 from teleop_il.evaluation import HoldPolicy, RandomPolicy
-from teleop_il.ik import GRIPPER_CLOSED, GRIPPER_OPEN, ArmController, _align_axis_down
+from teleop_il.ik import _IK_DT, GRIPPER_CLOSED, GRIPPER_OPEN, ArmController, _align_axis_down
 
 from rll.gate import null_verdict
 from rll.run_folder import new_run_folder
@@ -65,10 +66,41 @@ class SortArmController(ArmController):
         return data.site_xpos[self._gripper_site]
 
 
-def grasp_point(cube_xyz, z: float = GRASP_Z) -> np.ndarray:
+def square_yaw(y: float) -> float:
+    """Direction of the fingers for `AutoTurnArmController`: as at home on the target trays' side (y > 0), a quarter turn over
+    the source tray, and a smooth change between. Both are square to the cube, which lies along the world axes."""
+    part = min(max((-0.01 - y) / 0.06, 0.0), 1.0)
+    return -math.pi / 2 * part * part * (3 - 2 * part)
+
+
+class AutoTurnArmController(SortArmController):
+    """The same arm, but the wrist-roll joint keeps the fingers square to the cube, where `SortArmController` lets them turn
+    with the arm's pan and meet the cube at its corners. The turn depends only on where the gripper is."""
+
+    MAX_STEP = math.radians(6)                                  # per control step, so a takeover does not jerk the wrist
+
+    def reset(self, joints=None) -> None:
+        super().reset(joints)
+        rotation = self._cfg.get_transform_frame_to_world("gripperframe", "site").rotation().as_matrix()
+        turned = rotation @ self._home_rotation.T
+        self._yaw = math.atan2(turned[1, 0], turned[0, 0])
+
+    def track(self, target_position, iterations: int = 8) -> np.ndarray:
+        target = np.asarray(target_position, dtype=float)
+        self._yaw += min(max(square_yaw(target[1]) - self._yaw, -self.MAX_STEP), self.MAX_STEP)
+        c, s = math.cos(self._yaw), math.sin(self._yaw)
+        rotation = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ self._home_rotation
+        self._task.set_target(mink.SE3.from_rotation_and_translation(mink.SO3.from_matrix(rotation), target))
+        for _ in range(iterations):
+            velocity = mink.solve_ik(self._cfg, [self._task], _IK_DT, "daqp", 1e-3, limits=self._limits)
+            self._cfg.integrate_inplace(velocity, _IK_DT)
+        return self._cfg.q.copy()
+
+
+def grasp_point(cube_xyz, z: float = GRASP_Z, *, auto_turn: bool = False) -> np.ndarray:
     """Return the flipped-jaw gripper-frame target for a cube centre."""
     cx, cy = float(cube_xyz[0]), float(cube_xyz[1])
-    yaw = math.atan2(cy, cx)
+    yaw = square_yaw(cy) if auto_turn else math.atan2(cy, cx)
     closing_axis = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
     jaw_offset = EDGE_JAW_OFFSET if cx > 0.28 else JAW_OFFSET
     offset = jaw_offset * closing_axis

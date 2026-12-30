@@ -80,8 +80,8 @@ class SortTeleop(Teleop):
 class SortAssist:
     """Gate the gripper close using the measured gripper and cube positions."""
 
-    def __init__(self) -> None:
-        self._zone = AssistConfig()
+    def __init__(self, auto_turn: bool = False) -> None:
+        self._zone, self._auto_turn = AssistConfig(), auto_turn
         self.reset()
 
     def reset(self) -> None:
@@ -89,7 +89,7 @@ class SortAssist:
         self.fired = 0
 
     def update(self, out: TeleopOutput, *, ee: np.ndarray, cube: np.ndarray) -> TeleopOutput:
-        near = (np.linalg.norm(ee[:2] - grasp_point(cube)[:2]) < self._zone.radius_m
+        near = (np.linalg.norm(ee[:2] - grasp_point(cube, auto_turn=self._auto_turn)[:2]) < self._zone.radius_m
                 and ee[2] < self._zone.max_start_z)
         requested = out.joint_targets[5] == GRIPPER_CLOSED
         active = requested and near and not self._holding

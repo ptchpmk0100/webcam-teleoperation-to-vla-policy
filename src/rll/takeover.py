@@ -43,7 +43,7 @@ from rll.delay_link import ROUND_TRIPS_MS, DelayLine, one_way_steps
 from rll.pipe_policy import PipePolicy
 from rll.run_folder import new_run_folder
 from rll.seeds import DELAY_OPERATOR_SEEDS, DELAY_PILOT_SEEDS
-from rll.sort_expert import GRASP_Z, HOVER_Z, grasp_point
+from rll.sort_expert import GRASP_Z, HOVER_Z, AutoTurnArmController, grasp_point
 from rll.sort_scene import CAMERAS, CUBE_HALF, OBJECTS, TARGET_OBJECT, TRAYS, SortEnv, sentence_for
 from rll.sort_teleop import SORT_TELEOP_CONFIG, SortAssist, SortDisplay, SortTeleop
 
@@ -153,7 +153,11 @@ class OperatorControl:
     """Hand control and gripper gate of one attempt, able to start in the middle of an episode."""
 
     def __init__(self, env: SortEnv) -> None:
-        self._env, self._teleop, self._gate = env, TrayTeleop(HAND_CONFIG), SortAssist()
+        auto_turn = getattr(env, "auto_turn", False)
+        self._env, self._teleop, self._gate = env, TrayTeleop(HAND_CONFIG), SortAssist(auto_turn)
+        if auto_turn:
+            self._teleop._arm = AutoTurnArmController()
+            self._teleop.reset()
         self._kept_closed = False
         self._home: np.ndarray | None = None
         self._back: np.ndarray | None = None                 # the point still to move back to, after a takeover
@@ -373,7 +377,9 @@ class ScriptedOperator:
 
     GAIN, MAX_NUDGE, KEY_STEPS, PATIENCE = 0.05, 0.012, 30, 450  # KEY_STEPS: the gripper's travel plus the longest link
 
-    def __init__(self, take_over_after: int | None = None, deadline: float | None = None, clock=time.monotonic) -> None:
+    def __init__(self, take_over_after: int | None = None, deadline: float | None = None, clock=time.monotonic,
+                 auto_turn: bool = False) -> None:
+        self._auto_turn = auto_turn
         self._after, self._deadline, self._clock = take_over_after, deadline, clock
         self._hand, self._step, self._closed, self._phase, self._key_step = np.zeros(3), 0, False, "hover", -100
         self._pick = None
@@ -383,18 +389,18 @@ class ScriptedOperator:
 
     def _waypoint(self, seen: Picture) -> np.ndarray:
         waited = self._step - self._key_step > self.KEY_STEPS
-        place = grasp_point([*seen.target, 0.0])
+        place = grasp_point([*seen.target, 0.0], auto_turn=self._auto_turn)
         if self._phase == "hover":
             if seen.gripper_closed and seen.lift > 0.03:         # taken over with the cube in the gripper
                 self._closed, self._phase = True, "carry"
             elif seen.gripper_closed and waited:                 # taken over with a closed, empty gripper
                 self._press(False)
-            goal = grasp_point(seen.cube, HOVER_Z)
+            goal = grasp_point(seen.cube, HOVER_Z, auto_turn=self._auto_turn)
             if not seen.gripper_closed and np.linalg.norm(seen.ee - goal) < 0.006:
                 self._phase = "down"
             return goal
         if self._phase == "down":
-            goal = grasp_point(seen.cube, GRASP_Z)
+            goal = grasp_point(seen.cube, GRASP_Z, auto_turn=self._auto_turn)
             if np.linalg.norm(seen.ee[:2] - goal[:2]) < 0.008 and seen.ee[2] < goal[2] + 0.008:
                 self._pick, self._phase = goal, "close"
                 self._press(True)
@@ -491,7 +497,7 @@ class TargetDisplay(SortDisplay):
             self._add(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [0.012, 0, 0], list(back), (1.0, 0.85, 0.0, 0.8))
         cube = getattr(self._env, "cube", None)
         if cube is not None and self._env.lift < 0.01:
-            aim_x, aim_y = grasp_point(cube)[:2]
+            aim_x, aim_y = grasp_point(cube, auto_turn=getattr(self._env, "auto_turn", False))[:2]
             self._add(scene, mujoco.mjtGeom.mjGEOM_BOX, [0.0015, 0.0015, HOVER_Z / 2], [aim_x, aim_y, HOVER_Z / 2],
                       (0.1, 0.45, 1.0, 0.8))
 
@@ -504,19 +510,19 @@ class TargetDisplay(SortDisplay):
             cv2.putText(window, text, (left + 6, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
         cube = getattr(self._env, "cube", None)
         if cube is not None and self._env.lift < 0.01:
-            window[-AIM_SIZE - 4:-4, 4:4 + AIM_SIZE] = aim_inset(cube, self._env.ee_position())
+            window[-AIM_SIZE - 4:-4, 4:4 + AIM_SIZE] = aim_inset(cube, self._env.ee_position(), getattr(self._env, "auto_turn", False))
         return window
 
 
 AIM_SIZE, AIM_PIXELS_PER_M = 160, 1600          # the inset shows 5 cm to each side of the aim point
 
 
-def aim_inset(cube: np.ndarray, ee: np.ndarray) -> np.ndarray:
+def aim_inset(cube: np.ndarray, ee: np.ndarray, auto_turn: bool = False) -> np.ndarray:
     """A close look from straight above, without the arm that hides this in the 3D views: the cube, the point to lower the
     hand onto (blue) and the hand (white, held at the edge when farther away). Up is away from the arm's base, as in the
     main view."""
     import cv2
-    aim = grasp_point(cube)[:2]
+    aim = grasp_point(cube, auto_turn=auto_turn)[:2]
     image = np.full((AIM_SIZE, AIM_SIZE, 3), 40, np.uint8)
     middle = AIM_SIZE // 2
 
@@ -586,7 +592,7 @@ def _fill_screen(cv2) -> None:
 
 @contextmanager
 def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1280, 960),
-                     full_screen: bool = False):
+                     full_screen: bool = False, auto_turn: bool = False):
     """Yields `new_operator(deadline)` for `run_block`, on the webcam, the hand tracker and one window."""
     import cv2
     from teleop_il import live
@@ -603,6 +609,7 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
         ok, image = camera.read()
         if ok:
             print(f"camera picture {image.shape[1]}x{image.shape[0]}", flush=True)
+        view.auto_turn = auto_turn
         display = TargetDisplay(view)
         cleanup.callback(display.close)
         cleanup.callback(cv2.destroyAllWindows)
@@ -692,6 +699,7 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             raise ValueError(f"--policy must be a trained policy, not {args.policy!r}")
     cube_only = getattr(args, "cube_only", False)
     env, policy = CubeOnlyEnv() if cube_only else SortEnv(), None
+    env.auto_turn = args.auto_turn
     try:
         if condition.method == "takeovers":                      # load and warm up before the clock starts
             policy = PipePolicy(server_command(kind, rest, {}))
@@ -701,18 +709,18 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             except HarnessError as error:
                 raise ValueError(str(error)) from None
             policy({**env.reset(seeds[0], tray=TRAY), "images": {c: env.render(c) for c in CAMERAS}, "sentence": SENTENCE})
-        record = {**record, "full_screen": args.full_screen, "cube_only": cube_only, "policy": args.policy if policy is not None else None,
+        record = {**record, "full_screen": args.full_screen, "cube_only": cube_only, "auto_turn": args.auto_turn, "policy": args.policy if policy is not None else None,
                   "command": ["env", "-u", "PYTHONPATH", "uv", "run", "python", "-m", "rll.takeover", *argv]}
         with ExitStack() as stack:
             if args.dry_run:
                 steps = 40 if condition.method == "takeovers" else None
 
                 def new_operator(deadline):
-                    return ScriptedOperator(steps, deadline)
+                    return ScriptedOperator(steps, deadline, auto_turn=args.auto_turn)
                 options = {"source": "synthetic", "wait": lambda seconds: None}
             else:
                 new_operator, options = stack.enter_context(
-                    webcam_operators(env.model, condition, args.camera_device, args.camera_size, args.full_screen)), {}
+                    webcam_operators(env.model, condition, args.camera_device, args.camera_size, args.full_screen, args.auto_turn)), {}
             folder = new_run_folder(args.runs_dir, f"{name}-dry-run" if args.dry_run else name)
             print(f"recording {condition.name} to {folder}", flush=True)
             result = run_block(env, condition, seeds, new_operator, policy, folder, record=record, **limits, **options)
@@ -749,6 +757,7 @@ def main(argv=None) -> int:
     shared.add_argument("--camera-device", type=int, default=0, help="webcam number, /dev/videoN")
     shared.add_argument("--camera-size", default="1280x960")
     shared.add_argument("--full-screen", action="store_true", help="show the operator window on the whole screen")
+    shared.add_argument("--auto-turn", action="store_true", help="the wrist keeps the fingers square to the cube by itself")
     shared.add_argument("--dry-run", action="store_true", help="a scripted operator instead of the webcam; never study data")
     record = sub.add_parser("record", parents=[shared], help="record one block of the plan")
     record.add_argument("--block", type=int, required=True)

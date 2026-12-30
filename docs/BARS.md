@@ -567,3 +567,6 @@ The operator found the wrist view hard to read. The two small views now follow t
 
 ## Amendment 2026-12-30 (23:21 CET), before any counted attempt: the main bar is 15 points
 The operator chose to lower the change of the gap that the main bar asks for from 20 points to 15, in either direction. Both 95% intervals must still exclude zero. Reason: in a simulation on made-up data, a true change of 20 points passed the old bar only about half the time. This replaces "20 points" in the main bar above, also in its "Not met" wording.
+
+## Note 2026-12-31 (00:10 CET), before any counted attempt: why corner grips fail, and a switch to try
+The fingers turn with the arm's pan while the cube always lies along the world axes, so they often meet it at a corner. Measured with the scripted expert (right tray, seeds 8800-8859, one fixed aiming error per attempt in a random direction, 600 steps), cubes sorted of 60, as now against `--auto-turn`: no error 58 and 58; 5 mm 48 and 58; 10 mm 26 and 55. With `--auto-turn` the wrist-roll joint keeps the fingers square to the cube by itself; the robot, the hand control and the aim are the same. A version where the operator turned the hand was removed again (it would shake). Not decided: the starting policy learned with the old wrist, so use in rescues needs a test first. Each folder records `auto_turn`.

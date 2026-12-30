@@ -533,3 +533,16 @@ def test_cube_only_keeps_the_cube_and_is_refused_for_takeovers(tmp_path, capsys)
     assert all(bare.object_pose(name)[1] == -3.0 for name in ("red cube", "yellow cylinder", "orange cup", "blue block"))
     code = takeover.main(["pilot", "--method", "takeovers", "--delay-ms", "0", "--cube-only", "--dry-run", "--runs-dir", str(tmp_path)])
     assert code == 1 and "--cube-only is for demos" in capsys.readouterr().err
+
+
+def test_auto_turn_keeps_the_fingers_square_to_the_cube_and_does_not_jerk():
+    arm = takeover.AutoTurnArmController()
+    goal = grasp_point([0.2, -0.155, 0.0], auto_turn=True)
+    start, last, biggest = arm.position(), arm.home_joints, 0.0
+    for i in range(80):
+        joints = arm.track(start + (goal - start) * min(i / 50, 1))
+        biggest, last = max(biggest, abs(joints[4] - last[4])), joints
+    turned = arm._cfg.get_transform_frame_to_world("gripperframe", "site").rotation().as_matrix() @ arm._home_rotation.T
+    assert np.degrees(np.arctan2(turned[1, 0], turned[0, 0])) == pytest.approx(-90, abs=3)
+    assert np.linalg.norm(arm.position() - goal) < 0.003
+    assert np.degrees(biggest) < 12
