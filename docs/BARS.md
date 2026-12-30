@@ -581,3 +581,6 @@ The operator chose this on 2026-12-30 (23:53 CET). Full demonstrations and the 2
 - **Pilot:** at 0 ms, each method until the operator has taken over in 10 attempts (`pilot --rescues 10`), on layouts of its own (`DELAY_RESCUE_PILOT_SEEDS`, 50 per method). It is descriptive: two different sets of layouts, one operator, `takeovers` first, so practice favours `handback`. It replaces no bar.
 - **Wrist (`--auto-turn`):** if used, it is used in both methods. Checked on the 64 layouts where the policy failed in an exploratory test, with a scripted grasp from the failed state: of 58 cubes held with the old wrist the policy then finished 55; of 55 held with the new one, 53. So the policy can go on after the new grip. What mixing the two wrists does to training is not known.
 - **Still open, before the first main block:** the bars (at least 20% less work at 0 ms; at most 10 points lost after retraining: chosen, not measured), the number of helpers, the block plan, when to take over, and the training and report code for the two methods.
+
+## Amendment 2026-12-31 (00:20 CET), before the four sets of the second reading: the operator keeps auto-turn
+After practice the operator chose to keep `--auto-turn`. All four sets of the second reading and every later recording use it. The first reading and gate 1 were recorded with the old wrist.
