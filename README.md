@@ -1870,8 +1870,8 @@ python3 tools/kaggle_delay_study.py bundle --datasets runs/<stamp>-delay-dataset
 $R rll.takeover_report main <the delay-study folder from Kaggle>
 ```
 
-Keys: T takes over, SPACE clutch, pinch thumb and index (or G) for the gripper, W/S forward and back, N gives up, Q quits. T also engages the clutch. The gripper closes only near the cube; the arm is never moved for you.
-The webcam is asked for 1920x1080 and the hand gain is 1.5 times the sorting recorder's. A pink frame marks the target tray; the tray called "right" is at the top left of the window. To grip, use the close look in the bottom left corner: move the white dot (the hand) into the blue ring and go down, and the still finger clears the cube. A blue post marks the same point in the 3D views. `--dry-run` replaces the webcam with a scripted operator.
+Keys: T takes over, SPACE clutch, G gripper, W/S forward and back, N gives up, Q quits. T also engages the clutch. The gripper closes only near the cube; the arm is never moved for you.
+The webcam is asked for 1280x960 and the hand gain is 1.5 times the sorting recorder's. A pink frame marks the target tray; the tray called "right" is at the top left of the window. To grip, use the close look in the bottom left corner: move the white dot (the hand) into the blue ring and go down, and the still finger clears the cube. A blue post marks the same point in the 3D views. `--dry-run` replaces the webcam with a scripted operator.
 
 **What is checked.** `env -u PYTHONPATH uv run pytest tests/test_takeover.py tests/test_kaggle_delay_study.py -q`: at 0 ms the arm moves exactly as on the direct link, and at 200 and 400 ms exactly
 the same but late; the arm does not jump at a takeover and a held cube stays held; every stored episode replays to a sorted cube; the time log adds up to the block's length; the analysis finds a made-up 30-point change and rarely

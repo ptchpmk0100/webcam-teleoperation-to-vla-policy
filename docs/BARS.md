@@ -530,3 +530,6 @@ Changes from the operator's practice (no cube was counted as sorted in either ru
 
 ## Amendment 2026-12-30 (14:10 CET), before any counted attempt: an aim marker for the operator
 The SO-101 has one still and one moving finger, and the operator reported the still finger knocking the cube on the way down. The operator chose to keep the arm and add a marker: while the cube is on the table, the operator's window shows a blue post at the grasp point beside the cube and, in a corner, a view from above with the cube, the grasp point and the hand (`rll.sort_expert.grasp_point`, from the cube's true position, delayed like the rest of the picture). The policy does not see it. It is the same in every condition and is named with every result, with the gripper gate. Task, gates and recipe are unchanged.
+
+## Amendment 2026-12-30 (14:25 CET), before any counted attempt: no pinch, camera back to 1280x960
+After a third practice run (5 sorted of 6 finished attempts; not data) the operator asked to drop the pinch: the gripper opened when the hand left the picture or the fingers moved slightly. Only G works the gripper. The camera is asked for 1280x960 again: asked for 1920x1080 it delivered 1280x720, which is less tall.

@@ -52,7 +52,7 @@ SENTENCE = sentence_for(TRAY)
 GAIN_SCALE = 1.5                             # hand-to-arm gain of the earlier right-tray sessions
 # The older sessions' box ended at y = -0.17, short of the grasp point of the cubes nearest the source tray's far wall.
 HAND_CONFIG = replace(SORT_TELEOP_CONFIG, low=(0.03, -0.215, 0.015), gain_y=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_y,
-                      gain_z=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_z, pinch_closes_gripper=True)
+                      gain_z=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_z)
 METHODS = ("demos", "takeovers")
 ROUNDS = 3                                   # every condition once per round
 BLOCK_MINUTES = 20.0
@@ -158,7 +158,7 @@ class OperatorControl:
 
     def take_over(self, joints) -> None:
         """Continue from `joints` without moving the arm. A closed gripper stays closed until the operator has closed their own
-        (pinch or G) and opened it again, so a cube the policy already holds is not dropped."""
+        (G) and opened it again, so a cube the policy already holds is not dropped."""
         self._teleop.resume_from(joints)
         self._kept_closed = float(joints[5]) < CLOSED_BELOW
 
@@ -168,7 +168,7 @@ class OperatorControl:
             if out.joint_targets[5] != GRIPPER_CLOSED:
                 joints = out.joint_targets.copy()
                 joints[5] = GRIPPER_CLOSED
-                return replace(out, joint_targets=joints, info={**out.info, "assist": "off", "holding": True})
+                return replace(out, joint_targets=joints, info={**out.info, "assist": "off", "holding": True, "kept": True})
             self._kept_closed, self._gate._holding = False, True
         out = self._gate.update(out, ee=self._env.ee_position(), cube=self._env.cube_position())
         return replace(out, info={**out.info, "holding": self._gate._holding})
@@ -523,14 +523,13 @@ def _lines(seen: Picture, state: dict, condition: Condition, left: float | None)
     assist = seen.info.get("assist", "off")
     return [who, f"{condition.method}, {condition.delay_ms} ms added", *([] if left is None else [f"{max(left, 0) / 60:.1f} min left"]),
             "clutch ENGAGED (SPACE releases)" if state["engaged"] else "clutch released: press SPACE",
-            f"gripper {'CLOSED' if seen.gripper_closed else 'open'} (pinch or G)   forward {100 * state['forward']:+.1f} cm (W/S)",
-            "holding: pinch and open to let go" if seen.info.get("holding") and not state["key_closed"]
-            else "near the cube: pinch closes" if assist == "ready" else "gripper closes only near the cube",
+            f"gripper {'CLOSED' if state['key_closed'] else 'open'} (G)   forward {100 * state['forward']:+.1f} cm (W/S)",
+            "near the cube: G closes" if assist == "ready" else "gripper closes only near the cube",
             "grip: white dot into blue ring, then go down", "N gives up   Q quits the block"]
 
 
 @contextmanager
-def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1920, 1080)):
+def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1280, 960)):
     """Yields `new_operator(deadline)` for `run_block`, on the webcam, the hand tracker and one window."""
     import cv2
     from teleop_il import live
@@ -567,6 +566,8 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
                     return None
                 last_ms = max(last_ms + 1, int(now * 1000))
                 hand = tracker.detect(image, last_ms) if ok else None
+                if seen.info.get("kept") and not state.get("synced"):    # show a cube taken over as held: one G opens
+                    state["key_closed"] = state["synced"] = True         # once only: a late picture must not undo a G
                 view.show(seen)
                 assist = seen.info.get("assist", "off")
                 banner = "SORTED!" if seen.sorted else ""
@@ -672,7 +673,7 @@ def main(argv=None) -> int:
     shared.add_argument("--policy", default=None, help="the starting policy of a takeovers block, e.g. lerobot:CHECKPOINT_DIR")
     shared.add_argument("--runs-dir", type=Path, default=Path("runs"))
     shared.add_argument("--camera-device", type=int, default=0, help="webcam number, /dev/videoN")
-    shared.add_argument("--camera-size", default="1920x1080")
+    shared.add_argument("--camera-size", default="1280x960")
     shared.add_argument("--dry-run", action="store_true", help="a scripted operator instead of the webcam; never study data")
     record = sub.add_parser("record", parents=[shared], help="record one block of the plan")
     record.add_argument("--block", type=int, required=True)

@@ -140,19 +140,15 @@ def test_taking_over_outside_the_hand_box_does_not_pull_the_arm_into_it(env):
     np.testing.assert_allclose(out.info["target"], start, atol=1e-6)
 
 
-def _pinching(step: int, closed: bool) -> HandFrame:
-    world = np.zeros((21, 3))
-    world[8, 0] = 0.01 if closed else 0.09                    # thumb tip to index tip
-    return HandFrame(step * 0.05, np.full((21, 3), 0.5), world, True)
-
-
 def test_a_cube_taken_over_is_released_only_after_the_operators_own_grip_opens(env):
     env.reset(SEED, tray=TRAY)
     joints = env.data.ctrl.copy()
     joints[5] = takeover.GRIPPER_CLOSED
     control = takeover.OperatorControl(env)
     control.take_over(joints)
-    gripper = [control.update(_pinching(i, closed)).joint_targets[5] for i, closed in enumerate([False, False, True, False])]
+    keys = [False, False, True, False]                                    # G not pressed yet, pressed, pressed again
+    gripper = [control.update(HandFrame(i * 0.05, np.full((21, 3), 0.5), None, True, key)).joint_targets[5]
+               for i, key in enumerate(keys)]
     assert gripper == pytest.approx([takeover.GRIPPER_CLOSED] * 3 + [takeover.GRIPPER_OPEN])
 
 
