@@ -52,7 +52,7 @@ SENTENCE = sentence_for(TRAY)
 GAIN_SCALE = 1.5                             # hand-to-arm gain of the earlier right-tray sessions
 # The older sessions' box ended at y = -0.17, short of the grasp point of the cubes nearest the source tray's far wall.
 HAND_CONFIG = replace(SORT_TELEOP_CONFIG, low=(0.03, -0.215, 0.015), gain_y=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_y,
-                      gain_z=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_z)
+                      gain_z=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_z, pinch_closes_gripper=True)
 METHODS = ("demos", "takeovers")
 ROUNDS = 3                                   # every condition once per round
 BLOCK_MINUTES = 20.0
@@ -157,15 +157,15 @@ class OperatorControl:
         return self._gate.fired
 
     def take_over(self, joints) -> None:
-        """Continue from `joints` without moving the arm. A closed gripper stays closed until the operator has a closed
-        gripper key and opens it, so a cube the policy already holds is not dropped."""
+        """Continue from `joints` without moving the arm. A closed gripper stays closed until the operator has closed their own
+        (pinch or G) and opened it again, so a cube the policy already holds is not dropped."""
         self._teleop.resume_from(joints)
         self._kept_closed = float(joints[5]) < CLOSED_BELOW
 
     def update(self, frame: HandFrame) -> TeleopOutput:
         out = self._teleop.update(frame)
         if self._kept_closed:
-            if not frame.close_gripper:
+            if out.joint_targets[5] != GRIPPER_CLOSED:
                 joints = out.joint_targets.copy()
                 joints[5] = GRIPPER_CLOSED
                 return replace(out, joint_targets=joints, info={**out.info, "assist": "off", "holding": True})
@@ -436,6 +436,26 @@ class PictureView:
         return self._ee.copy()
 
 
+class TargetDisplay(SortDisplay):
+    """The sorting window with a pink frame on the tray the cube belongs in. The tray's name is the scene's, not the screen's:
+    the "right" tray is at the top left of this window. Only the operator sees the frame; the policy's cameras do not."""
+
+    def _decorate(self, scene, assist: str) -> None:
+        super()._decorate(scene, assist)
+        tray = TRAYS[TRAY]
+        (x, y), (hx, hy), z = tray.center_xy, tray.half_xy, tray.wall_height + 0.002
+        for dx, dy, sx, sy in ((hx, 0, 0.003, hy), (-hx, 0, 0.003, hy), (0, hy, hx, 0.003), (0, -hy, hx, 0.003)):
+            self._add(scene, mujoco.mjtGeom.mjGEOM_BOX, [sx, sy, 0.002], [x + dx, y + dy, z], (1.0, 0.1, 0.8, 1.0))
+
+
+def preview(image: np.ndarray) -> np.ndarray:
+    """The webcam picture padded to the preview tile's 4:3, so a wide camera is shown whole and not squeezed."""
+    height, width = image.shape[:2]
+    top = max(0, (width * 3 // 4 - height) // 2)
+    side = max(0, (height * 4 // 3 - width) // 2)
+    return np.pad(image, ((top, top), (side, side), (0, 0)))
+
+
 def apply_key(key: int, state: dict, method: str) -> bool:
     """One key press on the operator's state; false means quit. T and N are new, the rest are the foundation's keys."""
     from teleop_il import live
@@ -459,13 +479,14 @@ def _lines(seen: Picture, state: dict, condition: Condition, left: float | None)
     assist = seen.info.get("assist", "off")
     return [who, f"{condition.method}, {condition.delay_ms} ms added", *([] if left is None else [f"{max(left, 0) / 60:.1f} min left"]),
             "clutch ENGAGED (SPACE releases)" if state["engaged"] else "clutch released: press SPACE",
-            f"gripper {'CLOSED' if state['key_closed'] else 'open'} (G)   forward {100 * state['forward']:+.1f} cm (W/S)",
-            "near the cube: G closes" if assist == "ready" else "gripper closes only near the cube",
-            "green cube into the RIGHT tray, let go, move away", "N gives up   Q quits the block"]
+            f"gripper {'CLOSED' if seen.gripper_closed else 'open'} (pinch or G)   forward {100 * state['forward']:+.1f} cm (W/S)",
+            "holding: pinch and open to let go" if seen.info.get("holding") and not state["key_closed"]
+            else "near the cube: pinch closes" if assist == "ready" else "gripper closes only near the cube",
+            "green cube into the PINK tray, let go, move away", "N gives up   Q quits the block"]
 
 
 @contextmanager
-def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1280, 960)):
+def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[int, int] = (1920, 1080)):
     """Yields `new_operator(deadline)` for `run_block`, on the webcam, the hand tracker and one window."""
     import cv2
     from teleop_il import live
@@ -479,7 +500,10 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
         cleanup.callback(camera.close)
         live.plain_letter_keys()
         view = PictureView(model)
-        display = SortDisplay(view)
+        ok, image = camera.read()
+        if ok:
+            print(f"camera picture {image.shape[1]}x{image.shape[0]}", flush=True)
+        display = TargetDisplay(view)
         cleanup.callback(display.close)
         cleanup.callback(cv2.destroyAllWindows)
         last_ms = -1
@@ -499,12 +523,11 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
                     return None
                 last_ms = max(last_ms + 1, int(now * 1000))
                 hand = tracker.detect(image, last_ms) if ok else None
-                live.sync_gripper_key(state, seen.info)
                 view.show(seen)
                 assist = seen.info.get("assist", "off")
                 banner = "SORTED!" if seen.sorted else ""
                 left = None if deadline is None else deadline - now
-                cv2.imshow("sorting (Q quits)", display.compose(image if ok else None, _lines(seen, state, condition, left),
+                cv2.imshow("sorting (Q quits)", display.compose(preview(image) if ok else None, _lines(seen, state, condition, left),
                                                                 assist=assist, banner=banner))
                 if not apply_key(cv2.waitKey(1) & 0xFF, state, condition.method):
                     return None
@@ -605,7 +628,7 @@ def main(argv=None) -> int:
     shared.add_argument("--policy", default=None, help="the starting policy of a takeovers block, e.g. lerobot:CHECKPOINT_DIR")
     shared.add_argument("--runs-dir", type=Path, default=Path("runs"))
     shared.add_argument("--camera-device", type=int, default=0, help="webcam number, /dev/videoN")
-    shared.add_argument("--camera-size", default="1280x960")
+    shared.add_argument("--camera-size", default="1920x1080")
     shared.add_argument("--dry-run", action="store_true", help="a scripted operator instead of the webcam; never study data")
     record = sub.add_parser("record", parents=[shared], help="record one block of the plan")
     record.add_argument("--block", type=int, required=True)
