@@ -34,7 +34,7 @@ from rll.seeds import (
 )
 from rll.sort_replay_check import _named_trays, _replay
 from rll.sort_scene import SortEnv
-from rll.takeover import BLOCK_FILE, CONDITIONS, SENTENCE, TRAY, plan, recorded_blocks
+from rll.takeover import BLOCK_FILE, HAND_BACK_LIFT, CONDITIONS, SENTENCE, TRAY, plan, recorded_blocks
 from rll.task_sentences import FORMAT_VERSION, SIDECAR
 from rll.tasks import performs
 
@@ -46,12 +46,15 @@ def replays(env: SortEnv, episode: Episode) -> bool:
 
 
 def check(folder: Path, env: SortEnv | None = None) -> tuple[int, list[str]]:
-    """(episodes, files that do not sort the cube when replayed) of `folder/dataset`."""
+    """(episodes, files that do not end as recorded when replayed) of `folder/dataset`: with the cube sorted, or, for a part
+    that was handed back to the policy, with the cube held at the hand-back height."""
     data, env = read_dataset(Path(folder) / "dataset"), env or SortEnv()
     if data.manifest.get("task") != "sort" or data.manifest.get("tray") != TRAY:
         raise DatasetError(f"{folder} was not recorded on the {TRAY} tray of the sorting scene")
-    bad = [entry["file"] for entry, episode in zip(data.manifest["episodes"], data.episodes, strict=True)
-           if not replays(env, episode)]
+    attempts = json.loads((Path(folder) / BLOCK_FILE).read_text())["attempts"]
+    ends = [part["end"] for a in attempts if a["stored"] for part in a.get("parts") or [{"end": "sorted"}] if part.get("steps", 1)]
+    bad = [entry["file"] for entry, episode, end in zip(data.manifest["episodes"], data.episodes, ends, strict=True)
+           if not (replays(env, episode) or end == "handed back" and env.lift_height() >= HAND_BACK_LIFT)]
     return len(data.episodes), bad
 
 

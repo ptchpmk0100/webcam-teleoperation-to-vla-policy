@@ -546,3 +546,46 @@ def test_auto_turn_keeps_the_fingers_square_to_the_cube_and_does_not_jerk():
     assert np.degrees(np.arctan2(turned[1, 0], turned[0, 0])) == pytest.approx(-90, abs=3)
     assert np.linalg.norm(arm.position() - goal) < 0.003
     assert np.degrees(biggest) < 12
+
+
+@pytest.mark.parametrize("delay_ms", [0, 400])
+def test_hand_back_returns_the_arm_to_a_reset_policy_and_a_second_rescue_is_stored_too(tmp_path, delay_ms):
+    env, resets = SortEnv(), []
+
+    class Hold:
+        """Keeps the arm where it is, also with the cube in its gripper."""
+        def reset(self):
+            resets.append(1)
+
+        def __call__(self, obs):
+            return env.data.ctrl.copy()
+    result = takeover.run_block(env, Condition("handback", delay_ms), [SEED], lambda deadline: takeover.ScriptedOperator(
+        40, hand_back=True), Hold(), tmp_path / "b", rescues=1, source="synthetic", wait=lambda s: None)
+    (attempt,) = result["attempts"]
+    first, second = attempt["parts"]
+    assert (attempt["outcome"], len(resets), result["stored"], attempt["takeovers"]) == ("sorted", 2, 2, 2)
+    assert (first["end"], second["end"]) == ("handed back", "sorted")
+    assert second["takeover_step"] >= first["takeover_step"] + first["steps"] + 30
+    assert first["steps"] + second["steps"] == attempt["operator_steps"]
+    assert all(attempt["seconds"][phase] > 0 for phase in ("watching", "driving"))
+    assert takeover_data.check(tmp_path / "b") == (2, [])
+
+
+def test_hand_back_is_ignored_while_the_cube_is_not_held_up():
+    count = iter(range(10_000))
+    still = HandFrame(0.0, None, None, False, False, 0.0)
+
+    def operator(seen):
+        step = next(count)
+        return Command(still, take_over=step >= 10, hand_back=step == 20, give_up=step >= 40)
+    attempt = run_attempt(SortEnv(), SEED, Condition("handback", 0), operator, Stuck(1), TimeLog())
+    assert (attempt.outcome, [p["end"] for p in attempt.parts], attempt.episodes) == ("gave up", ["gave up"], ())
+
+
+def test_the_h_key_works_only_when_the_cube_is_up_and_t_works_again_after_it():
+    state = {"engaged": True, "key_closed": True, "forward": 0.0, "take_over": True, "give_up": False, "can_hand_back": False}
+    assert takeover.apply_key(ord("h"), state, "handback") and state["take_over"]
+    state["can_hand_back"] = True
+    assert takeover.apply_key(ord("h"), state, "takeovers") and state["take_over"]
+    assert takeover.apply_key(ord("h"), state, "handback") and state["hand_back"] and not state["take_over"] and not state["engaged"]
+    assert takeover.apply_key(ord("t"), state, "handback") and state["take_over"] and state["engaged"]

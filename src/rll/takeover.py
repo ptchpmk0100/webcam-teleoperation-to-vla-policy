@@ -1,14 +1,17 @@
-"""Webcam sorting sessions for the delay study: full demonstrations or takeover corrections, over a delayed link.
+"""Webcam sorting sessions for the delay study, over a delayed link: rescues of a failing policy, and full demonstrations.
 
 The task is the tray scene (`rll.sort_scene`): put the green cube in the RIGHT tray.
 
   python -m rll.takeover plan                                        the 18 blocks in their fixed order
   python -m rll.takeover record --block N --policy lerobot:DIR       block N of the plan (20 minutes of wall clock)
   python -m rll.takeover pilot --method demos --delay-ms 400         10 attempts on the pilot seeds, never training data
+  python -m rll.takeover pilot --method handback --delay-ms 0 --rescues 10 --policy lerobot:DIR     until 10 rescues are done
 
 Methods. `demos`: the operator drives the arm from the start of every attempt. `takeovers`: the starting policy drives, the
 operator watches and presses T to take over; from then on the operator drives to the end of the attempt. Only the
 operator's part is stored, and only if the cube ends up in the tray. A policy that sorts the cube alone adds nothing.
+`handback`: as `takeovers`, but once the cube is held at least 5 cm up the operator presses H and the policy, reset, drives on.
+If it fails again the operator can take over again; each of the operator's parts is stored as an episode of its own.
 
 The link (`rll.delay_link`): the picture is late by half of the round trip, and hand, keys and takeover key by the other half. The
 policy and the gripper gate run beside the arm and are not delayed. The gate lets the gripper close only near the cube, whose
@@ -42,7 +45,7 @@ from teleop_il.teleop import HandFrame, TeleopOutput
 from rll.delay_link import ROUND_TRIPS_MS, DelayLine, one_way_steps
 from rll.pipe_policy import PipePolicy
 from rll.run_folder import new_run_folder
-from rll.seeds import DELAY_OPERATOR_SEEDS, DELAY_PILOT_SEEDS
+from rll.seeds import DELAY_OPERATOR_SEEDS, DELAY_PILOT_SEEDS, DELAY_RESCUE_PILOT_SEEDS
 from rll.sort_expert import GRASP_Z, HOVER_Z, AutoTurnArmController, grasp_point
 from rll.sort_scene import CAMERAS, CUBE_HALF, OBJECTS, TARGET_OBJECT, TRAYS, SortEnv, sentence_for
 from rll.sort_teleop import SORT_TELEOP_CONFIG, SortAssist, SortDisplay, SortTeleop
@@ -53,7 +56,9 @@ GAIN_SCALE = 1.5                             # hand-to-arm gain of the earlier r
 # The older sessions' box ended at y = -0.17, short of the grasp point of the cubes nearest the source tray's far wall.
 HAND_CONFIG = replace(SORT_TELEOP_CONFIG, low=(0.03, -0.215, 0.015), gain_y=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_y,
                       gain_z=GAIN_SCALE * SORT_TELEOP_CONFIG.gain_z)
-METHODS = ("demos", "takeovers")
+METHODS = ("demos", "takeovers", "handback")
+RESCUES = ("takeovers", "handback")          # the policy starts, the operator steps in
+HAND_BACK_LIFT = 0.05                        # metres between the table and the cube's lowest point
 ROUNDS = 3                                   # every condition once per round
 BLOCK_MINUTES = 20.0
 ORDER_SEED = 20261230                        # fixes the order of the blocks; chosen once, before any recording
@@ -86,7 +91,7 @@ class Condition:
         return f"{self.method}-{self.delay_ms}"
 
 
-CONDITIONS = tuple(Condition(m, d) for m in METHODS for d in ROUND_TRIPS_MS)
+CONDITIONS = tuple(Condition(m, d) for m in ("demos", "takeovers") for d in ROUND_TRIPS_MS)     # the first design's blocks
 
 
 @dataclass(frozen=True)
@@ -132,7 +137,8 @@ class Picture:
 class Command:
     """What the operator sends each step."""
     frame: HandFrame
-    take_over: bool = False                  # stays true once pressed
+    take_over: bool = False                  # stays true from T until H
+    hand_back: bool = False                  # true for the one step in which H was pressed
     give_up: bool = False
 
 
@@ -224,14 +230,20 @@ class Attempt:
     outcome: str                             # "sorted", "policy alone", "gave up", "time limit" or "cut off"
     steps: int
     takeover_step: int | None                # the step at which the operator got control
-    episode: Episode | None = None
-    moved_back: bool | None = None           # after a takeover: whether the arm reached the start position again
+    episodes: tuple[Episode, ...] = ()       # one per part the operator drove
+    moved_back: bool | None = None           # whether the arm reached the start position again after every takeover
+    parts: tuple[dict, ...] = ()             # the operator's parts, in order: first step, steps, how it ended
+    seconds: dict = field(default_factory=dict)              # wall clock of this attempt per phase
+
+    @property
+    def episode(self) -> Episode | None:
+        return self.episodes[0] if self.episodes else None
 
     def as_json(self) -> dict:
         return {"seed": self.seed, "outcome": self.outcome, "steps": self.steps, "takeover_step": self.takeover_step,
-                "moved_back": self.moved_back,
-                "stored": self.episode is not None,
-                "operator_steps": None if self.episode is None else self.episode.steps}
+                "moved_back": self.moved_back, "stored": bool(self.episodes),
+                "operator_steps": sum(e.steps for e in self.episodes) if self.episodes else None,
+                "takeovers": len(self.parts), "parts": list(self.parts), "seconds": self.seconds}
 
 
 def _picture(env: SortEnv, driver: str, info: dict) -> Picture:
@@ -256,14 +268,20 @@ def _episode(seed: int, start: dict, rows: list[tuple], flagged: bool, fired: in
 def run_attempt(env: SortEnv, seed: int, condition: Condition, operator: Operator, policy, log: TimeLog, *,
                 source: str = "human", max_steps: int = MAX_STEPS) -> Attempt:
     """One attempt from `env.reset(seed)`. `policy` (obs -> six joint targets) drives a `takeovers` attempt until the
-    operator's takeover arrives at the arm; in a `demos` attempt the arm waits for the operator's first command."""
+    operator's takeover arrives at the arm; in a `demos` attempt the arm waits for the operator's first command. In a `handback`
+    attempt the control can change hands several times, and `max_steps` holds for each turn."""
     obs = env.reset(seed, tray=TRAY)
-    takeovers = condition.method == "takeovers"
-    if takeovers:
+    takeovers = condition.method in RESCUES
+    before = dict(log.seconds)
+
+    def fresh_policy() -> None:
         if isinstance(policy, PipePolicy):
             policy.reset(seed)
         elif hasattr(policy, "reset"):
             policy.reset()
+
+    if takeovers:
+        fresh_policy()
     control = OperatorControl(env)
     control.start_here()
     delay = one_way_steps(condition.delay_ms)
@@ -271,8 +289,18 @@ def run_attempt(env: SortEnv, seed: int, condition: Condition, operator: Operato
     pictures = DelayLine(delay, before=_picture(env, "policy" if takeovers else "nobody", info))
     commands = DelayLine(delay)
     start, rows, flagged, began, requested = None, [], False, None, not takeovers
-    outcome, step = "time limit", 0
-    while step < max_steps if began is None else step - began < max_steps:
+    outcome, step, turn = "time limit", 0, 0                       # `turn` is the step at which the present driver began
+    parts, stored, moved = [], [], []
+
+    def end_part(how: str) -> None:
+        fired = control.fired - sum(e.assist_fired for e in stored)
+        parts.append({"takeover_step": began, "steps": len(rows), "end": how})
+        if rows:
+            stored.append(_episode(seed, start, rows, flagged, fired, source))
+        if control.moved_back is not None:
+            moved.append(control.moved_back)
+
+    while step - turn < max_steps:
         driver = "operator" if began is not None else "policy" if takeovers else "nobody"
         sent = operator(pictures.push(_picture(env, driver, info)))
         if sent is None:
@@ -284,10 +312,15 @@ def run_attempt(env: SortEnv, seed: int, condition: Condition, operator: Operato
             outcome = "gave up"
             break
         if began is None and command is not None and (command.take_over or not takeovers):
-            began, start = step, _start_state(env)
+            began, turn, start, rows = step, step, _start_state(env), []
             env.restore({**start, "time": float(env.data.time), "target_tray": TRAY})         # what a replay of the stored part does
             if takeovers:
                 control.take_over(env.data.ctrl.copy())
+        elif (condition.method == "handback" and began is not None and command.hand_back and env.lift_height() >= HAND_BACK_LIFT
+              and env.data.ctrl[5] < CLOSED_BELOW):
+            end_part("handed back")
+            began, turn, rows, info, requested = None, step, [], {}, False
+            fresh_policy()
         if began is not None:
             out = control.update(command.frame)
             action, info, flagged = out.joint_targets, out.info, out.flagged
@@ -304,14 +337,17 @@ def run_attempt(env: SortEnv, seed: int, condition: Condition, operator: Operato
         log.mark("driving" if began is not None else "waiting" if requested else "watching", step=True)
         step += 1
         if env.success():
-            outcome = "policy alone" if began is None else "sorted"
+            outcome = "policy alone" if began is None and not parts else "sorted"
             for _ in range(delay):                                      # the operator sees it when the picture arrives
                 if operator(pictures.push(_picture(env, driver, info))) is None:
                     break
                 log.mark("waiting", step=True)
             break
-    episode = _episode(seed, start, rows, flagged, control.fired, source) if outcome == "sorted" else None
-    return Attempt(seed, outcome, step, began, episode, control.moved_back)
+    if began is not None:
+        end_part(outcome)
+    seconds = {phase: log.seconds[phase] - before[phase] for phase in PHASES}
+    return Attempt(seed, outcome, step, parts[0]["takeover_step"] if parts else None, tuple(stored) if outcome == "sorted" else (),
+                   all(moved) if moved else None, tuple(parts), seconds)
 
 
 # ---- one block -----------------------------------------------------------------------------------------------------------
@@ -324,9 +360,10 @@ def _timing(log: TimeLog) -> dict | None:
 
 
 def run_block(env, condition: Condition, seeds, new_operator, policy, folder: Path, *, seconds: float | None = None,
-              attempts: int | None = None, source: str = "human", clock=time.monotonic, wait=time.sleep,
+              attempts: int | None = None, rescues: int | None = None, source: str = "human", clock=time.monotonic, wait=time.sleep,
               record: dict | None = None) -> dict:
-    """Attempts over `seeds` until `seconds` of `clock` have passed or `attempts` are done, stored in `folder`.
+    """Attempts over `seeds` until `seconds` of `clock` have passed, or `attempts` are done, or the operator has taken over in
+    `rescues` of them; stored in `folder`.
 
     `new_operator(deadline)` makes the operator of one attempt; `deadline` is a clock time or None. The dataset and
     `block.json` are written even after Ctrl-C or a crash, with `complete` false."""
@@ -335,7 +372,7 @@ def run_block(env, condition: Condition, seeds, new_operator, policy, folder: Pa
     complete, stopped = False, False
     try:
         for index, seed in enumerate(seeds):
-            if attempts is not None and index >= attempts:
+            if attempts is not None and index >= attempts or rescues is not None and sum(bool(a.parts) for a in done) >= rescues:
                 break
             if index:
                 wait(RESET_SECONDS)
@@ -345,15 +382,15 @@ def run_block(env, condition: Condition, seeds, new_operator, policy, folder: Pa
             attempt = run_attempt(env, seed, condition, new_operator(deadline), policy, log, source=source)
             log.mark("resetting")
             done.append(attempt)
-            if attempt.episode is not None:
-                writer.add(attempt.episode)
+            for episode in attempt.episodes:
+                writer.add(episode)
             print(f"attempt {len(done)}, seed {seed}: {attempt.outcome} after {attempt.steps * CONTROL_DT:.1f} s", flush=True)
             if attempt.outcome == "cut off":
                 stopped = deadline is None or clock() < deadline         # Q, not the end of the block
                 break
         else:
-            if deadline is not None:
-                raise RuntimeError(f"all {len(seeds)} seeds of this block are used before its time is up")
+            if deadline is not None or rescues is not None and sum(bool(a.parts) for a in done) < rescues:
+                raise RuntimeError(f"all {len(seeds)} seeds of this block are used before it is done")
         complete = not stopped
     finally:
         steps = _timing(log)
@@ -361,7 +398,7 @@ def run_block(env, condition: Condition, seeds, new_operator, policy, folder: Pa
                   "delay_ms": condition.delay_ms, "source": source, "complete": complete, "seconds": log.total,
                   "asked_seconds": seconds, "time_log_seconds": log.seconds, "step_ms": steps,
                   "delay_ms_at_median_step": None if steps is None else 2 * one_way_steps(condition.delay_ms) * steps["p50"],
-                  "stored": sum(a.episode is not None for a in done), "attempts": [a.as_json() for a in done]}
+                  "stored": sum(len(a.episodes) for a in done), "attempts": [a.as_json() for a in done]}
         writer.close({"task": "sort", "tray": TRAY, "condition": condition.name, "attempted_seeds": [a.seed for a in done]})
         (folder / BLOCK_FILE).write_text(json.dumps(result, indent=2) + "\n")
     return result
@@ -375,11 +412,11 @@ class ScriptedOperator:
 
     It nudges a virtual hand towards the next waypoint by a small share of the error it sees, so it stays stable at 400 ms."""
 
-    GAIN, MAX_NUDGE, KEY_STEPS, PATIENCE = 0.05, 0.012, 30, 450  # KEY_STEPS: the gripper's travel plus the longest link
+    GAIN, MAX_NUDGE, KEY_STEPS, PATIENCE, RETAKE = 0.05, 0.012, 30, 450, 200  # KEY_STEPS: the gripper's travel plus the longest link
 
     def __init__(self, take_over_after: int | None = None, deadline: float | None = None, clock=time.monotonic,
-                 auto_turn: bool = False) -> None:
-        self._auto_turn = auto_turn
+                 auto_turn: bool = False, hand_back: bool = False) -> None:
+        self._auto_turn, self._hand_back, self._handed = auto_turn, hand_back, None
         self._after, self._deadline, self._clock = take_over_after, deadline, clock
         self._hand, self._step, self._closed, self._phase, self._key_step = np.zeros(3), 0, False, "hover", -100
         self._pick = None
@@ -430,6 +467,13 @@ class ScriptedOperator:
         if self._deadline is not None and self._clock() >= self._deadline:
             return None
         taking = self._after is None or self._step >= self._after
+        back = False
+        if self._hand_back and self._handed is None and self._phase == "carry" and seen.lift > HAND_BACK_LIFT + 0.01:
+            back, self._handed = True, self._step                # hand back once; if the policy does not finish, take over again
+        if self._handed is not None and not back:
+            taking = self._step >= self._handed + self.RETAKE
+            if self._step == self._handed + self.RETAKE:
+                self._hand, self._phase = np.zeros(3), "hover"
         if taking and seen.driver == "operator":
             error = self._waypoint(seen) - seen.ee
             self._hand += np.clip(self.GAIN * error, -self.MAX_NUDGE, self.MAX_NUDGE)
@@ -439,7 +483,8 @@ class ScriptedOperator:
         image[:, 1] -= dz / HAND_CONFIG.gain_z
         frame = HandFrame(self._step * CONTROL_DT, image, None, taking, self._closed, float(dx))
         self._step += 1
-        return Command(frame, take_over=taking, give_up=self._step > (self._after or 0) + self.PATIENCE)
+        patience = self.PATIENCE + (0 if self._handed is None else self._handed + self.RETAKE)
+        return Command(frame, take_over=taking and not back, hand_back=back, give_up=self._step > (self._after or 0) + patience)
 
 
 # ---- the webcam operator -------------------------------------------------------------------------------------------------
@@ -550,13 +595,16 @@ def preview(image: np.ndarray) -> np.ndarray:
 
 
 def apply_key(key: int, state: dict, method: str) -> bool:
-    """One key press on the operator's state; false means quit. T and N are new, the rest are the foundation's keys."""
+    """One key press on the operator's state; false means quit. T, H and N are new, the rest are the foundation's keys."""
     from teleop_il import live
     ch = chr(key).lower() if 32 < key < 127 else ""
     if ch == "t":
-        if method == "takeovers" and not state["take_over"]:
+        if method in RESCUES and not state["take_over"]:
             state["take_over"] = state["engaged"] = True
-            state["key_closed"] = False                          # a G pressed while watching does not close the gripper
+            state["key_closed"] = state["synced"] = False        # a G pressed while watching does not close the gripper
+    elif ch == "h":
+        if method == "handback" and state.get("can_hand_back"):
+            state["hand_back"], state["take_over"], state["engaged"] = True, False, False
     elif ch == "n":
         state["give_up"] = True
     elif ch != "r":
@@ -564,13 +612,21 @@ def apply_key(key: int, state: dict, method: str) -> bool:
     return True
 
 
+def can_hand_back(seen: Picture) -> bool:
+    """As far as the late picture tells; the arm checks again when the key arrives."""
+    return seen.driver == "operator" and seen.gripper_closed and seen.lift >= HAND_BACK_LIFT
+
+
 def _lines(seen: Picture, state: dict, condition: Condition, left: float | None) -> list[str]:
-    if condition.method == "takeovers" and seen.driver == "policy":
+    if condition.method in RESCUES and seen.driver == "policy":
         who = "takeover sent" if state["take_over"] else "POLICY drives: T takes over"
     else:
         who = "YOU drive"
     assist = seen.info.get("assist", "off")
-    return [who, *(["first move back to the yellow ball"] if "back" in seen.info else []), f"{condition.method}, {condition.delay_ms} ms added", *([] if left is None else [f"{max(left, 0) / 60:.1f} min left"]),
+    back = []
+    if condition.method == "handback" and seen.driver == "operator":
+        back = ["H: HAND BACK to the policy" if can_hand_back(seen) else "hold the cube 5 cm up, then H hands back"]
+    return [who, *back, *(["first move back to the yellow ball"] if "back" in seen.info else []), f"{condition.method}, {condition.delay_ms} ms added", *([] if left is None else [f"{max(left, 0) / 60:.1f} min left"]),
             "clutch ENGAGED (SPACE releases)" if state["engaged"] else "clutch released: press SPACE",
             f"gripper {'CLOSED' if state['key_closed'] else 'open'} (G)   forward {100 * state['forward']:+.1f} cm (W/S)",
             "near the cube: G closes" if assist == "ready" else "gripper closes only near the cube",
@@ -641,12 +697,13 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
                 left = None if deadline is None else deadline - now
                 cv2.imshow(WINDOW, display.compose(preview(image) if ok else None, _lines(seen, state, condition, left),
                                                                 assist=assist, banner=banner))
+                state["can_hand_back"], state["hand_back"] = can_hand_back(seen), False
                 if not apply_key(cv2.waitKey(1) & 0xFF, state, condition.method):
                     return None
                 args = (state["engaged"], state["key_closed"], state["forward"])
                 t = now - began
                 frame = HandFrame(t, None, None, *args) if hand is None else live.landmarks_to_frame(t, hand, *args)
-                return Command(frame, state["take_over"], state["give_up"])
+                return Command(frame, state["take_over"], state["hand_back"], state["give_up"])
 
             return operate
 
@@ -688,22 +745,24 @@ def recorded_blocks(runs_dir: Path) -> dict[int, Path]:
 def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, record: dict) -> int:
     from rll.policy_harness import HarnessError, parse_policy
     from rll.sort_harness import CHECKPOINT_KINDS, _need_both_cameras, server_command
-    if condition.method == "takeovers":
+    if condition.method in RESCUES:
         if not args.policy:
-            raise ValueError("a takeovers block needs --policy, for example lerobot:CHECKPOINT_DIR")
+            raise ValueError("a rescue block needs --policy, for example lerobot:CHECKPOINT_DIR")
         try:
             kind, rest = parse_policy(args.policy)
         except HarnessError as error:
             raise ValueError(str(error)) from None
         if kind not in (*CHECKPOINT_KINDS, "pipe"):
             raise ValueError(f"--policy must be a trained policy, not {args.policy!r}")
+    if record["block"] is not None and not args.dry_run:
+        raise ValueError("the study's methods changed on 2026-12-31 (docs/BARS.md) and its new blocks are not planned yet")
     cube_only = getattr(args, "cube_only", False)
     env, policy = CubeOnlyEnv() if cube_only else SortEnv(), None
     env.auto_turn = args.auto_turn
     try:
-        if condition.method == "takeovers":                      # load and warm up before the clock starts
+        if condition.method in RESCUES:                          # load and warm up before the clock starts
             policy = PipePolicy(server_command(kind, rest, {}))
-            policy.reset()
+            policy.reset(seeds[0])
             try:
                 _need_both_cameras(policy.last_reply.get("cameras"))
             except HarnessError as error:
@@ -713,10 +772,10 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
                   "command": ["env", "-u", "PYTHONPATH", "uv", "run", "python", "-m", "rll.takeover", *argv]}
         with ExitStack() as stack:
             if args.dry_run:
-                steps = 40 if condition.method == "takeovers" else None
+                steps = 40 if condition.method in RESCUES else None
 
                 def new_operator(deadline):
-                    return ScriptedOperator(steps, deadline, auto_turn=args.auto_turn)
+                    return ScriptedOperator(steps, deadline, auto_turn=args.auto_turn, hand_back=condition.method == "handback")
                 options = {"source": "synthetic", "wait": lambda seconds: None}
             else:
                 new_operator, options = stack.enter_context(
@@ -769,6 +828,7 @@ def main(argv=None) -> int:
     pilot.add_argument("--recheck", type=int, choices=range(1, len(RECHECK_DELAYS) + 1), default=None,
                        help="one of the four sets of the second reading of gate 2")
     pilot.add_argument("--cube-only", action="store_true", help="show no other objects than the green cube (demos only)")
+    pilot.add_argument("--rescues", type=int, default=None, help="go on until you have taken over this often (0 ms only)")
     pilot.add_argument("--practice", action="store_true", help="warm-up on other seeds, not read by the pilot gates")
     try:
         args = parser.parse_args(argv)
@@ -784,6 +844,15 @@ def main(argv=None) -> int:
             if args.cube_only and args.method != "demos":
                 raise ValueError("--cube-only is for demos: the starting policy was trained with the other objects there")
             # Each pilot cell has its own ten layouts, so a later cell is not rehearsed; practice has the block's last ten.
+            if args.rescues is not None and not args.practice:
+                if args.method not in RESCUES or args.delay_ms or args.rescues < 1 or args.recheck is not None:
+                    raise ValueError("--rescues is a positive number, for takeovers or handback at --delay-ms 0")
+                half = len(DELAY_RESCUE_PILOT_SEEDS) // 2
+                first = half * RESCUES.index(args.method)
+                return _run(args, argv, condition, DELAY_RESCUE_PILOT_SEEDS[first:first + half], f"rescue-pilot-{args.method}",
+                            {"rescues": args.rescues}, {"block": None, "round": None})
+            if args.method == "handback" and not args.practice:
+                raise ValueError("handback needs --rescues N or --practice")
             cell = len(DELAY_PILOT_SEEDS) // PILOT_ATTEMPTS - 1 if args.practice else CONDITIONS.index(condition)
             seeds = DELAY_PILOT_SEEDS[cell * PILOT_ATTEMPTS:(cell + 1) * PILOT_ATTEMPTS]
             name = "delay-practice" if args.practice else "delay-pilot"
