@@ -533,3 +533,23 @@ def test_cube_only_keeps_the_cube_and_is_refused_for_takeovers(tmp_path, capsys)
     assert all(bare.object_pose(name)[1] == -3.0 for name in ("red cube", "yellow cylinder", "orange cup", "blue block"))
     code = takeover.main(["pilot", "--method", "takeovers", "--delay-ms", "0", "--cube-only", "--dry-run", "--runs-dir", str(tmp_path)])
     assert code == 1 and "--cube-only is for demos" in capsys.readouterr().err
+
+
+def test_turning_the_hand_turns_the_fingers_and_only_with_the_switch():
+    def frame(t, degrees, engage=True):
+        image = np.full((21, 3), 0.5)
+        a = np.radians(degrees - 90)                               # the hand points up in the picture
+        image[9, :2] = image[0, :2] + 0.1 * np.array([np.cos(a) * 3 / 4, np.sin(a)])
+        return HandFrame(t, image, None, engage, False, 0.0)
+
+    for hand_turn, wanted in ((True, 40.0), (False, 0.0)):
+        teleop = takeover.TrayTeleop(takeover.HAND_CONFIG, hand_turn)
+        start = teleop.update(frame(0.0, 0)).joint_targets
+        for i in range(1, 60):
+            out = teleop.update(frame(i / 20, 40))
+        assert np.degrees(teleop.turn) == pytest.approx(wanted, abs=1.0)
+        moved = np.degrees(np.abs(out.joint_targets - start))
+        assert moved[4] > 30 if hand_turn else moved[4] < 3
+        for i in range(60, 70):                                    # clutch released: the turn stays
+            teleop.update(frame(i / 20, 0, engage=False))
+        assert np.degrees(teleop.turn) == pytest.approx(wanted, abs=1.0)

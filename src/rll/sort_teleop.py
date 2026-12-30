@@ -82,6 +82,7 @@ class SortAssist:
 
     def __init__(self) -> None:
         self._zone = AssistConfig()
+        self.turn = 0.0                              # the operator's turn of the fingers, which moves the grasp point
         self.reset()
 
     def reset(self) -> None:
@@ -89,7 +90,7 @@ class SortAssist:
         self.fired = 0
 
     def update(self, out: TeleopOutput, *, ee: np.ndarray, cube: np.ndarray) -> TeleopOutput:
-        near = (np.linalg.norm(ee[:2] - grasp_point(cube)[:2]) < self._zone.radius_m
+        near = (np.linalg.norm(ee[:2] - grasp_point(cube, turn=self.turn)[:2]) < self._zone.radius_m
                 and ee[2] < self._zone.max_start_z)
         requested = out.joint_targets[5] == GRIPPER_CLOSED
         active = requested and near and not self._holding

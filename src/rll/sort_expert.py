@@ -8,10 +8,11 @@ import sys
 import time
 from pathlib import Path
 
+import mink
 import mujoco
 import numpy as np
 from teleop_il.evaluation import HoldPolicy, RandomPolicy
-from teleop_il.ik import GRIPPER_CLOSED, GRIPPER_OPEN, ArmController, _align_axis_down
+from teleop_il.ik import _IK_DT, GRIPPER_CLOSED, GRIPPER_OPEN, ArmController, _align_axis_down
 
 from rll.gate import null_verdict
 from rll.run_folder import new_run_folder
@@ -65,10 +66,28 @@ class SortArmController(ArmController):
         return data.site_xpos[self._gripper_site]
 
 
-def grasp_point(cube_xyz, z: float = GRASP_Z) -> np.ndarray:
+class TurnArmController(SortArmController):
+    """The same arm, with an extra turn of the fingers about the vertical that the operator chooses. It is done by the
+    wrist-roll joint. With `turn` at 0 the wrist follows the arm's pan, as `SortArmController` does."""
+
+    turn = 0.0                                      # radians, counterclockwise seen from above
+
+    def track(self, target_position, iterations: int = 8) -> np.ndarray:
+        target = np.asarray(target_position, dtype=float)
+        yaw = math.atan2(target[1], target[0]) - self._home_yaw + self.turn
+        c, s = math.cos(yaw), math.sin(yaw)
+        rotation = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ self._home_rotation
+        self._task.set_target(mink.SE3.from_rotation_and_translation(mink.SO3.from_matrix(rotation), target))
+        for _ in range(iterations):
+            velocity = mink.solve_ik(self._cfg, [self._task], _IK_DT, "daqp", 1e-3, limits=self._limits)
+            self._cfg.integrate_inplace(velocity, _IK_DT)
+        return self._cfg.q.copy()
+
+
+def grasp_point(cube_xyz, z: float = GRASP_Z, *, turn: float = 0.0) -> np.ndarray:
     """Return the flipped-jaw gripper-frame target for a cube centre."""
     cx, cy = float(cube_xyz[0]), float(cube_xyz[1])
-    yaw = math.atan2(cy, cx)
+    yaw = math.atan2(cy, cx) + turn
     closing_axis = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
     jaw_offset = EDGE_JAW_OFFSET if cx > 0.28 else JAW_OFFSET
     offset = jaw_offset * closing_axis
