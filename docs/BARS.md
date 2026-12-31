@@ -597,3 +597,6 @@ Also read from these folders: a control step took 58 to 63 ms at the median, not
 
 ## Result 2026-12-31: rescue pilot, both methods
 `takeovers`: `runs/20261231T180628Z-rescue-pilot-takeovers`, 29 attempts, the policy sorted 19 alone, 10 rescues, 9 ended sorted and 1 reached the time limit; all 9 stored episodes sort the cube when replayed (`takeover_data check`). Driving plus waiting per successful rescue: median 17.0 s, mean 17.8 s; with the failed rescue's time counted, 22.5 s per success. `handback` (above): 10 of 10, median 10.4 s, mean 11.9 s. By the median the hand-back rescue took about 39% less operator work. Descriptive only: one operator, 10 rescues each, different cube layouts (seeds from 8900 and from 8950), `handback` recorded first. The hand-back folder passes its replay check too (10 of 10 handed-back parts leave the cube held).
+
+## Amendment 2026-12-31 (19:21 CET), before any counted rescue: no added delay
+The operator chose to drop the added delay from the main study, after gate 2 was not met on either reading. Both rescue methods are compared at 0 ms only, and no claim is made about delay. A delay comparison later would be a new entry with its own gate.
