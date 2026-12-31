@@ -584,3 +584,6 @@ The operator chose this on 2026-12-30 (23:53 CET). Full demonstrations and the 2
 
 ## Amendment 2026-12-31 (00:20 CET), before the four sets of the second reading: the operator keeps auto-turn
 After practice the operator chose to keep `--auto-turn`. All four sets of the second reading and every later recording use it. The first reading and gate 1 were recorded with the old wrist.
+
+## Result 2026-12-31: gate 2, second reading, not met
+One operator, `--full-screen --cube-only --auto-turn` in all four sets, read from the tool's output. 400 ms: 17 of 20 sorted, median 19.1 s (`runs/20261231T171311Z-delay-recheck-1`, `runs/20261231T172140Z-delay-recheck-3`). 0 ms: 19 of 20 sorted, median 17.2 s (`runs/20261231T171801Z-delay-recheck-2`, `runs/20261231T172601Z-delay-recheck-4`). Median 11% longer (needed at least 25%), 2 fewer sorted (needed at least 6). The first reading was not met either (7 and 9 of 10). As fixed before: there is no third reading and the main recording does not start at 400 ms; any change of delay or task is a new entry here. The sets were recorded in the order 400, 0, 400, 0 on an easier scene than the study's.
