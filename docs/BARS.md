@@ -590,3 +590,7 @@ One operator, `--full-screen --cube-only --auto-turn` in all four sets, read fro
 
 ## Amendment 2026-12-31 (18:50 CET), before any counted rescue: when to take over
 In the second practice run the operator took over within about 1.5 s of every start, before the policy had tried, so those were not rescues. Fixed now, for both rescue methods: press T only when the clock in the window shows 20 s and the cube is not held up, or sooner if the policy has dropped the cube or pushed it where it cannot be picked up again. 20 s is chosen from practice (6 of 7 cubes the policy sorted alone there were in the tray within 15 s). The window now shows the seconds since the attempt began.
+
+## Result 2026-12-31: rescue pilot, `handback` complete
+`runs/20261231T175528Z-rescue-pilot-handback`: 21 attempts, the policy sorted 11 alone, the operator rescued 10 and all 10 ended sorted, each with one take-over. Driving plus waiting per rescue: median 10.4 s, mean 11.9 s (wall clock). Descriptive only. The first `takeovers` run (`runs/20261231T175344Z-rescue-pilot-takeovers`) was stopped during its third attempt, its first rescue, and is not used; it is run again from its first layout, so the operator has seen three of its layouts and will have had more practice than in `handback`, against the order fixed before.
+Also read from these folders: a control step took 58 to 63 ms at the median, not 50 ms, so the screen's clock runs ahead of the simulation by about a quarter and an added delay of 400 ms lasts about that much longer in wall-clock time.
