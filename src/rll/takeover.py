@@ -2,7 +2,7 @@
 
 The task is the tray scene (`rll.sort_scene`): put the green cube in the RIGHT tray.
 
-  python -m rll.takeover plan                                        the 18 blocks in their fixed order
+  python -m rll.takeover plan                                        the 4 blocks in their fixed order
   python -m rll.takeover record --block N --policy lerobot:DIR       block N of the plan (20 minutes of wall clock)
   python -m rll.takeover pilot --method demos --delay-ms 400         10 attempts on the pilot seeds, never training data
   python -m rll.takeover pilot --method handback --delay-ms 0 --rescues 10 --policy lerobot:DIR     until 10 rescues are done
@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import random
 import sys
 import time
 from collections.abc import Callable
@@ -47,7 +46,15 @@ from rll.pipe_policy import PipePolicy
 from rll.run_folder import new_run_folder
 from rll.seeds import DELAY_OPERATOR_SEEDS, DELAY_PILOT_SEEDS, DELAY_RESCUE_PILOT_SEEDS
 from rll.sort_expert import GRASP_Z, HOVER_Z, AutoTurnArmController, grasp_point
-from rll.sort_scene import CAMERAS, CUBE_HALF, OBJECTS, TARGET_OBJECT, TRAYS, SortEnv, sentence_for
+from rll.sort_scene import (
+    CAMERAS,
+    CUBE_HALF,
+    OBJECTS,
+    TARGET_OBJECT,
+    TRAYS,
+    SortEnv,
+    sentence_for,
+)
 from rll.sort_teleop import SORT_TELEOP_CONFIG, SortAssist, SortDisplay, SortTeleop
 
 TRAY = "right"
@@ -59,10 +66,9 @@ HAND_CONFIG = replace(SORT_TELEOP_CONFIG, low=(0.03, -0.215, 0.015), gain_y=GAIN
 METHODS = ("demos", "takeovers", "handback")
 RESCUES = ("takeovers", "handback")          # the policy starts, the operator steps in
 HAND_BACK_LIFT = 0.05                        # metres between the table and the cube's lowest point
-ROUNDS = 3                                   # every condition once per round
 BLOCK_MINUTES = 20.0
-ORDER_SEED = 20261230                        # fixes the order of the blocks; chosen once, before any recording
-SEEDS_PER_ROUND = len(DELAY_OPERATOR_SEEDS) // ROUNDS
+BLOCK_ORDER = ("takeovers", "handback", "handback", "takeovers")      # A B B A, so practice favours neither
+SEEDS_PER_ROUND = 200                        # a round is one block of each method, on the same cube layouts
 PILOT_ATTEMPTS = 10
 RECHECK_DELAYS = (400, 0, 400, 0)             # the second reading of pilot gate 2: demos, in this order (docs/BARS.md)
 WINDOW = "sorting (Q quits)"
@@ -91,29 +97,25 @@ class Condition:
         return f"{self.method}-{self.delay_ms}"
 
 
-CONDITIONS = tuple(Condition(m, d) for m in ("demos", "takeovers") for d in ROUND_TRIPS_MS)     # the first design's blocks
+CONDITIONS = tuple(Condition(m, 0) for m in RESCUES)                  # what the main study compares, without added delay
+PILOT_CELLS = tuple(Condition(m, d) for m in ("demos", "takeovers") for d in ROUND_TRIPS_MS)     # each has its own layouts
 
 
 @dataclass(frozen=True)
 class Block:
-    number: int                              # 1 to 18, the order in which they are recorded
-    round: int                               # 1 to 3
+    number: int                              # 1 to 4, the order in which they are recorded
+    round: int                               # 1 or 2
     condition: Condition
 
     @property
     def seeds(self) -> tuple[int, ...]:
-        """Every condition meets the same cube layouts, in the same order; a round has its own."""
+        """Both methods meet the same cube layouts, in the same order; a round has its own."""
         first = (self.round - 1) * SEEDS_PER_ROUND
         return DELAY_OPERATOR_SEEDS[first:first + SEEDS_PER_ROUND]
 
 
 def plan() -> tuple[Block, ...]:
-    rng, blocks = random.Random(ORDER_SEED), []
-    for round_ in range(1, ROUNDS + 1):
-        order = list(CONDITIONS)
-        rng.shuffle(order)
-        blocks += [Block(len(blocks) + i, round_, c) for i, c in enumerate(order, start=1)]
-    return tuple(blocks)
+    return tuple(Block(n, (n + 1) // 2, Condition(method, 0)) for n, method in enumerate(BLOCK_ORDER, start=1))
 
 
 # ---- what crosses the link ---------------------------------------------------------------------------------------------
@@ -756,8 +758,6 @@ def _run(args, argv, condition: Condition, seeds, name: str, limits: dict, recor
             raise ValueError(str(error)) from None
         if kind not in (*CHECKPOINT_KINDS, "pipe"):
             raise ValueError(f"--policy must be a trained policy, not {args.policy!r}")
-    if record["block"] is not None and not args.dry_run:
-        raise ValueError("the study's methods changed on 2026-12-31 (docs/BARS.md) and its new blocks are not planned yet")
     cube_only = getattr(args, "cube_only", False)
     env, policy = CubeOnlyEnv() if cube_only else SortEnv(), None
     env.auto_turn = args.auto_turn
@@ -855,7 +855,7 @@ def main(argv=None) -> int:
                             {"rescues": args.rescues}, {"block": None, "round": None})
             if args.method == "handback" and not args.practice:
                 raise ValueError("handback needs --rescues N or --practice")
-            cell = len(DELAY_PILOT_SEEDS) // PILOT_ATTEMPTS - 1 if args.practice else CONDITIONS.index(condition)
+            cell = len(DELAY_PILOT_SEEDS) // PILOT_ATTEMPTS - 1 if args.practice else PILOT_CELLS.index(condition)
             seeds = DELAY_PILOT_SEEDS[cell * PILOT_ATTEMPTS:(cell + 1) * PILOT_ATTEMPTS]
             name = "delay-practice" if args.practice else "delay-pilot"
             record = {"block": None, "round": None}
@@ -873,6 +873,7 @@ def main(argv=None) -> int:
         if args.minutes is not None and not (args.dry_run and math.isfinite(args.minutes) and args.minutes > 0):
             raise ValueError("--minutes is for dry runs only, and positive: every counted block has the same length")
         block = blocks[args.block]
+        args.auto_turn = args.full_screen = True          # fixed for every block (docs/BARS.md)
         if not args.dry_run:
             done = recorded_blocks(args.runs_dir)
             if block.number in done:

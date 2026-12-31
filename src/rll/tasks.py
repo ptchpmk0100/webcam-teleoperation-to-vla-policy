@@ -86,6 +86,13 @@ TASKS: dict[str, Task] = {
 }
 
 
+def handed_back(manifest: dict, episode) -> bool:
+    """A rescue part of the delay study's `handback` method: it ends with the cube held up, and the policy sorts it afterwards.
+    Its last stored pose is one step before the hand-back, hence 1 cm under the 5 cm the key asks for."""
+    pose = np.asarray(episode.cube_pose)
+    return str(manifest.get("condition", "")).startswith("handback") and len(pose) > 0 and bool(pose[-1][2] >= CUBE_HALF + 0.04)
+
+
 def performs(task: str, episode, sentence: str | None = None) -> bool:
     """True if the episode's arrays perform `task` (KeyError for a name that is not in the registry)."""
     predicate = TASKS[task].performs

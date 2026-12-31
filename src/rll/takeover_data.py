@@ -1,13 +1,13 @@
 """Recorded blocks of the delay study -> one training dataset per condition.
 
   python -m rll.takeover_data check BLOCK_FOLDER...                  replay every stored episode; exit 0 only if all sort the cube
-  python -m rll.takeover_data build --start RUN --runs-dir runs      merge each condition's three blocks after the starting demos
+  python -m rll.takeover_data build --start RUN --runs-dir runs      merge each method's two blocks after the starting demos
   python -m rll.takeover_data label DATASET --runs-dir DIR           tasks.json for `rll.lerobot_export`, where the dataset is now
 
 `check` puts the simulator in the stored start state, plays the stored joint targets and asks the simulator whether the cube is in
-the right tray. `build` needs all 18 blocks of `rll.takeover plan`, complete and recorded by a person, and replays them first. RUN is
+the right tray. `build` needs all 4 blocks of `rll.takeover plan`, complete and recorded by a person, and replays them first. RUN is
 the folder of the scripted noisy demonstrations (`dataset/` and `tasks.json`); its right-tray episodes are taken. It writes a NEW
-folder `<stamp>-delay-datasets` with `<condition>/dataset` (starting demos first, then rounds 1 to 3) and `datasets.json`.
+folder `<stamp>-delay-datasets` with `<condition>/dataset` (starting demos first, then rounds 1 and 2) and `datasets.json`.
 The operator's part of a takeover is stored as an episode of its own, so the training reads it like any demonstration."""
 from __future__ import annotations
 
@@ -34,9 +34,17 @@ from rll.seeds import (
 )
 from rll.sort_replay_check import _named_trays, _replay
 from rll.sort_scene import SortEnv
-from rll.takeover import BLOCK_FILE, HAND_BACK_LIFT, CONDITIONS, SENTENCE, TRAY, plan, recorded_blocks
+from rll.takeover import (
+    BLOCK_FILE,
+    CONDITIONS,
+    HAND_BACK_LIFT,
+    SENTENCE,
+    TRAY,
+    plan,
+    recorded_blocks,
+)
 from rll.task_sentences import FORMAT_VERSION, SIDECAR
-from rll.tasks import performs
+from rll.tasks import handed_back, performs
 
 DATASETS_FILE = "datasets.json"
 
@@ -114,7 +122,8 @@ def label(dataset: Path, runs_dir: Path) -> Path:
     dataset = Path(dataset).resolve()
     data = read_dataset(dataset)
     entries = data.manifest["episodes"]
-    wrong = [m["file"] for m, e in zip(entries, data.episodes, strict=True) if not performs("sort", e, SENTENCE)]
+    wrong = [m["file"] for m, e in zip(entries, data.episodes, strict=True)
+             if not (performs("sort", e, SENTENCE) or handed_back(data.manifest, e))]
     if wrong:
         raise ValueError(f"{dataset}: {len(wrong)} episodes do not end in the {TRAY} tray, first {wrong[0]}")
     folder = new_run_folder(runs_dir, "delay-labels")
@@ -132,7 +141,7 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     chk = sub.add_parser("check", help="replay the stored episodes of recorded blocks")
     chk.add_argument("blocks", type=Path, nargs="+")
-    bld = sub.add_parser("build", help="one dataset per condition, from all 18 blocks")
+    bld = sub.add_parser("build", help="one dataset per condition, from all 4 blocks")
     bld.add_argument("--start", type=Path, required=True, help="run folder of the scripted noisy sorting demonstrations")
     bld.add_argument("--runs-dir", type=Path, default=Path("runs"))
     lab = sub.add_parser("label", help="write tasks.json for a dataset of the study")

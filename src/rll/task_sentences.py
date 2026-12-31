@@ -24,7 +24,7 @@ from pathlib import Path
 from teleop_il.dataset import MANIFEST, DatasetError, read_dataset
 
 from rll.run_folder import new_run_folder
-from rll.tasks import TASKS, performs, sentence_for
+from rll.tasks import TASKS, handed_back, performs, sentence_for
 
 FORMAT_VERSION = 1
 SIDECAR = "tasks.json"
@@ -99,7 +99,7 @@ def _problems(data: dict) -> list[str]:
             problems.append(f"{file}: sentence {entry.get('sentence')!r} is not one of the {task} sentences")
         if held_out is not None and entry.get("sentence") == held_out:
             problems.append(f"{file}: sentence is the held-out sentence {held_out!r}")
-        if not performs(task, episode, entry.get("sentence")):
+        if not (performs(task, episode, entry.get("sentence")) or task == "sort" and handed_back(dataset.manifest, episode)):
             problems.append(f"{file}: the episode's arrays do not perform {task!r}")
     return problems
 

@@ -51,21 +51,21 @@ def test_pilot_bundle_holds_the_code_and_the_checkpoint_and_no_caches(tmp_path):
 
 
 def test_an_incomplete_main_bundle_is_refused_before_anything_is_written(tmp_path):
-    (tmp_path / "data" / "demos-0" / "dataset").mkdir(parents=True)
+    (tmp_path / "data" / "takeovers-0" / "dataset").mkdir(parents=True)
     with pytest.raises(tool.Bad, match="not a complete output"):
         tool.bundle(tmp_path / "b.zip", None, tmp_path / "data", _repo(tmp_path / "repo"))
     assert not (tmp_path / "b.zip").exists()
 
 
 def test_finished_runs_of_earlier_sessions_are_skipped_and_seeds_go_round_the_conditions(tmp_path):
-    assert len(tool.jobs([tmp_path])) == 30
-    assert [s for _, s in tool.jobs([])[:7]] == [0] * 6 + [1]
-    done = tmp_path / "delay-study" / "demos-0-seed0"
+    assert len(tool.jobs([tmp_path])) == 10
+    assert [s for _, s in tool.jobs([])[:3]] == [0] * 2 + [1]
+    done = tmp_path / "delay-study" / "takeovers-0-seed0"
     done.mkdir(parents=True)
-    assert len(tool.jobs([tmp_path])) == 30                         # a folder without result.json is not finished
+    assert len(tool.jobs([tmp_path])) == 10                         # a folder without result.json is not finished
     (done / "result.json").write_text("{}")
     left = tool.jobs([tmp_path])
-    assert len(left) == 29 and ("demos-0", 0) not in left
+    assert len(left) == 9 and ("takeovers-0", 0) not in left
 
 
 @pytest.fixture
@@ -92,17 +92,17 @@ def fake_run(monkeypatch):
 def test_run_does_every_job_once(tmp_path, fake_run, capsys):
     calls, _ = fake_run
     assert tool.run(tmp_path / "out", tmp_path, "py", [], 2, 11, 1.5) == 0
-    assert len({c[1:] for c in calls}) == len(calls) == 30
+    assert len({c[1:] for c in calls}) == len(calls) == 10
     assert "the study is complete" in capsys.readouterr().out
 
 
 def test_run_starts_nothing_that_would_outlast_the_session_and_stops_after_a_failure(tmp_path, fake_run, capsys):
     calls, start = fake_run
     assert tool.run(tmp_path / "a", tmp_path, "py", [], 2, 1.0, 1.5) == 0
-    assert calls == [] and "30 runs left" in capsys.readouterr().out
-    start.fail = ("demos-0", "0")
+    assert calls == [] and "10 runs left" in capsys.readouterr().out
+    start.fail = ("takeovers-0", "0")
     assert tool.run(tmp_path / "b", tmp_path, "py", [], 1, 11, 1.5) == 1
-    assert len(calls) == 1 and "FAIL: demos-0-seed0" in capsys.readouterr().out
+    assert len(calls) == 1 and "FAIL: takeovers-0-seed0" in capsys.readouterr().out
 
 
 def test_images_that_cannot_be_made_fail_the_run_with_their_reason(tmp_path, fake_run, monkeypatch, capsys):

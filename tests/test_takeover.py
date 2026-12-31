@@ -10,7 +10,14 @@ from teleop_il.dataset import DatasetWriter, read_dataset
 from teleop_il.evaluation import wilson_interval
 from teleop_il.teleop import HandFrame
 
-from rll import seeds, takeover, takeover_data, takeover_report, task_sentences
+from rll import (
+    seeds,
+    sort_harness,
+    takeover,
+    takeover_data,
+    takeover_report,
+    task_sentences,
+)
 from rll.delay_link import DelayLine, one_way_steps
 from rll.sort_expert import SortExpert, grasp_point
 from rll.sort_harness import SEED_BLOCKS, _confusion
@@ -188,7 +195,7 @@ def test_the_preview_keeps_the_shape_of_a_wide_camera():
 
 # ---- attempts and what is stored -----------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("condition", takeover.CONDITIONS, ids=lambda c: c.name)
+@pytest.mark.parametrize("condition", takeover.PILOT_CELLS, ids=lambda c: c.name)
 def test_a_stored_episode_is_the_operators_part_only_and_replays(env, condition):
     takeovers, late = condition.method == "takeovers", condition.delay_ms // 100
     attempt = run_attempt(env, SEED, condition, ScriptedOperator(40 if takeovers else None), Stuck(20), TimeLog())
@@ -242,8 +249,10 @@ class FakeClock:
 def _block(env, folder, condition, seconds, record=None, seeds_=seeds.DELAY_OPERATOR_SEEDS[:20]):
     clock = FakeClock()
     folder.mkdir(parents=True)
-    after = 20 if condition.method == "takeovers" else None
-    result = run_block(env, condition, seeds_, lambda deadline: ScriptedOperator(after, deadline, clock), Stuck(10), folder,
+    after = 20 if condition.method in takeover.RESCUES else None
+    back = condition.method == "handback"
+    result = run_block(env, condition, seeds_, lambda deadline: ScriptedOperator(after, deadline, clock, hand_back=back),
+                       Stuck(1 if back else 10), folder,          # after a hand-back the arm holds until the operator is back
                        seconds=seconds, clock=clock, wait=clock.wait, record=record)
     return result
 
@@ -278,11 +287,12 @@ def test_a_crash_keeps_the_stored_episodes_and_marks_the_block_incomplete(env, t
 
 def test_the_plan_is_fixed_balanced_and_gives_every_condition_the_same_layouts():
     blocks = takeover.plan()
-    assert blocks == takeover.plan() and [b.number for b in blocks] == list(range(1, 19))
-    for round_ in (1, 2, 3):
+    assert blocks == takeover.plan() and [b.number for b in blocks] == [1, 2, 3, 4]
+    assert [b.condition.name for b in blocks] == ["takeovers-0", "handback-0", "handback-0", "takeovers-0"]
+    for round_ in (1, 2):
         mine = [b for b in blocks if b.round == round_]
         assert {b.condition for b in mine} == set(takeover.CONDITIONS) and len({b.seeds for b in mine}) == 1
-    assert len({s for b in blocks for s in b.seeds}) == 600
+    assert len({s for b in blocks for s in b.seeds}) == 400
 
 
 def test_the_delay_blocks_of_seeds_share_nothing_with_any_other_block():
@@ -297,17 +307,33 @@ def test_the_delay_blocks_of_seeds_share_nothing_with_any_other_block():
 
 # ---- command line --------------------------------------------------------------------------------------------------------
 
-def test_dry_run_command_writes_a_synthetic_block_that_the_study_does_not_count(tmp_path, capsys):
-    argv = ["record", "--block", "2", "--dry-run", "--minutes", "0.03", "--runs-dir", str(tmp_path)]
+def test_dry_run_command_writes_a_synthetic_block_that_the_study_does_not_count(tmp_path, capsys, monkeypatch):
+    class Still:
+        def __init__(self, command):
+            self.last_reply = {}
+
+        def reset(self, seed):
+            pass
+
+        def close(self):
+            pass
+
+        def __call__(self, obs):
+            return np.zeros(6)
+
+    monkeypatch.setattr(takeover, "PipePolicy", Still)
+    monkeypatch.setattr(sort_harness, "_need_both_cameras", lambda cameras: None)
+    argv = ["record", "--block", "2", "--dry-run", "--minutes", "0.03", "--policy", "pipe:none", "--runs-dir", str(tmp_path)]
     assert takeover.main(argv) == 0
     (folder,) = tmp_path.iterdir()
     data = json.loads((folder / "block.json").read_text())
-    assert (data["condition"], data["source"], data["round"]) == ("demos-0", "synthetic", 1)
+    assert (data["condition"], data["source"], data["round"]) == ("handback-0", "synthetic", 1)
+    assert data["auto_turn"] and data["full_screen"]                        # fixed for every block
     assert takeover.recorded_blocks(tmp_path) == {}
 
 
 @pytest.mark.parametrize("argv, message", [
-    (["record", "--block", "19"], "--block is 1 to 18"),
+    (["record", "--block", "5"], "--block is 1 to 4"),
     (["record", "--block", "2"], "the order is fixed: block 1 comes first"),
     (["record", "--block", "1"], "needs --policy"),
     (["record", "--block", "1", "--minutes", "5"], "dry runs only"),
@@ -395,16 +421,16 @@ def _scripted_run(env, folder, episodes):
 
 # ---- one dataset per condition -------------------------------------------------------------------------------------------
 
-def test_build_merges_the_three_blocks_of_each_condition_after_the_starting_demos(env, tmp_path):
+def test_build_merges_the_two_blocks_of_each_method_after_the_starting_demos(env, tmp_path):
     _scripted_run(env, tmp_path / "start", [(5_100, "left"), (5_101, "right")])
     runs = tmp_path / "runs"
     blocks = takeover.plan()
     for b in blocks[:-1]:
-        _block(env, runs / f"s-delay-block-{b.number:02d}", b.condition, 100, {"block": b.number, "round": b.round}, b.seeds)
-    with pytest.raises(ValueError, match="first block 18"):
+        _block(env, runs / f"s-delay-block-{b.number:02d}", b.condition, 200, {"block": b.number, "round": b.round}, b.seeds)
+    with pytest.raises(ValueError, match="first block 4"):
         takeover_data.build(tmp_path / "start", runs)
     b = blocks[-1]
-    _block(env, runs / f"s-delay-block-{b.number:02d}", b.condition, 100, {"block": b.number, "round": b.round}, b.seeds)
+    _block(env, runs / f"s-delay-block-{b.number:02d}", b.condition, 200, {"block": b.number, "round": b.round}, b.seeds)
     out = takeover_data.build(tmp_path / "start", runs)
     record = json.loads((out / "datasets.json").read_text())
     for condition in takeover.CONDITIONS:
@@ -412,9 +438,10 @@ def test_build_merges_the_three_blocks_of_each_condition_after_the_starting_demo
         assert (data.episodes[0].source, data.episodes[0].seed) == ("expert", 5_101)     # the left-tray one is left out
         assert len(data.episodes) == 1 + record["conditions"][condition.name]["operator_episodes"] >= 4
         rounds = [(e.seed - 8_200) // 200 for e in data.episodes[1:]]
-        assert rounds == sorted(rounds) and set(rounds) == {0, 1, 2}
-    dataset = out / "takeovers-400" / "dataset"
-    assert task_sentences.check(takeover_data.label(dataset, tmp_path / "labels") / "tasks.json") == 0
+        assert rounds == sorted(rounds) and set(rounds) == {0, 1}
+    for name in ("takeovers-0", "handback-0"):          # handed-back parts end with the cube held, and are labelled too
+        labels = takeover_data.label(out / name / "dataset", tmp_path / "labels")
+        assert task_sentences.check(labels / "tasks.json") == 0            # what the export checks first
     with pytest.raises(ValueError, match="do not end in the right tray"):
         takeover_data.label(tmp_path / "start" / "dataset", tmp_path / "labels")
 
@@ -422,27 +449,35 @@ def test_build_merges_the_three_blocks_of_each_condition_after_the_starting_demo
 # ---- reading the bars ----------------------------------------------------------------------------------------------------
 
 def _scores(p: dict[str, float], rng, spread=0.03):
-    """Made-up results: 5 runs x 200 layouts per condition with the given success rates."""
-    return {c.name: rng.random((5, 200)) < np.clip(p[c.name] + rng.normal(0, spread, (5, 1)), 0, 1) for c in takeover.CONDITIONS}
+    """Made-up results: 5 runs x 200 layouts per method with the given success rates."""
+    return {c.name: rng.random((5, 200)) < np.clip(p[c.method] + rng.normal(0, spread, (5, 1)), 0, 1) for c in takeover.CONDITIONS}
 
 
-def _rates(change: float) -> dict[str, float]:
-    return {"demos-0": 0.5, "takeovers-0": 0.6, "demos-200": 0.5, "takeovers-200": 0.6, "demos-400": 0.5, "takeovers-400": 0.6 + change}
-
-
-def test_the_change_of_the_gap_is_recovered_from_made_up_scores():
+def test_the_not_worse_bar_passes_equal_methods_and_refuses_a_large_loss():
     rng = np.random.default_rng(0)
-    results = [takeover_report.change_of_gap(_scores(_rates(-0.3), rng), i) for i in range(30)]
-    assert np.mean([r["change"] for r in results]) == pytest.approx(-30, abs=2)
-    assert np.mean([r["met"] for r in results]) > 0.9
+    equal = [takeover_report.learning_report(_scores({"takeovers": 0.6, "handback": 0.6}, rng), i)[1] for i in range(100)]
+    assert np.mean([r["met"] for r in equal]) > 0.75             # it passes about 8 in 10
+    worse = [takeover_report.learning_report(_scores({"takeovers": 0.6, "handback": 0.5}, rng), i)[1] for i in range(100)]
+    assert np.mean([r["met"] for r in worse]) < 0.05
 
 
-def test_no_change_of_the_gap_almost_never_meets_the_bar():
-    rng = np.random.default_rng(1)
-    results = [takeover_report.change_of_gap(_scores(_rates(0.0), rng), i) for i in range(200)]
-    assert np.mean([r["met"] for r in results]) < 0.02
-    inside = np.mean([r["over_training_runs"][0] <= 0 <= r["over_training_runs"][1] for r in results])
-    assert inside > 0.9                                                          # nominal 0.95
+def _attempt(method, outcome, driving):
+    return {"method": method, "outcome": outcome, "parts": [{}], "seconds": {"driving": driving, "waiting": 0.0}}
+
+
+def test_work_per_sorted_rescue_counts_failed_rescues_and_not_cut_ones():
+    attempts = [_attempt("takeovers", "sorted", 16.0)] * 9 + [_attempt("takeovers", "time limit", 36.0),
+                _attempt("takeovers", "cut off", 99.0)] + [_attempt("handback", "sorted", 10.0)] * 10
+    r = takeover_report.work_of(attempts)
+    assert r["seconds_per_sorted_rescue"] == {"takeovers": 20.0, "handback": 10.0} and r["met"]
+    assert r["rescues"]["takeovers"] == 10
+    with pytest.raises(takeover_report.ReportError, match="no sorted rescue"):
+        takeover_report.work_of(attempts[-10:])
+
+
+def test_the_work_command_needs_all_blocks(tmp_path, capsys):
+    assert takeover_report.main(["work", "--runs-dir", str(tmp_path)]) == 1
+    assert "block 1 is not recorded yet" in capsys.readouterr().out
 
 
 def _result(run, block="delay-dev") -> dict:
@@ -476,13 +511,12 @@ def test_a_score_made_another_way_is_refused(tmp_path, change):
         takeover_report.read_score(path)
 
 
-def test_main_report_command_reads_the_kaggle_folder_and_refuses_a_missing_run(tmp_path, capsys):
-    _write_scores(tmp_path, _scores(_rates(-0.4), np.random.default_rng(2)))
-    assert takeover_report.main(["main", str(tmp_path)]) == 0
-    text = capsys.readouterr().out
-    assert "BAR MET" in text and "descriptive only" in text
-    (tmp_path / "demos-0-seed3" / "result.json").unlink()
-    assert takeover_report.main(["main", str(tmp_path)]) == 1
+def test_learning_command_reads_the_kaggle_folder_and_refuses_a_missing_run(tmp_path, capsys):
+    _write_scores(tmp_path, _scores({"takeovers": 0.6, "handback": 0.65}, np.random.default_rng(2)))
+    assert takeover_report.main(["learning", str(tmp_path)]) == 0
+    assert "BAR MET" in capsys.readouterr().out
+    (tmp_path / "handback-0-seed3" / "result.json").unlink()
+    assert takeover_report.main(["learning", str(tmp_path)]) == 1
     assert capsys.readouterr().out.startswith("FAIL: ")
 
 
@@ -521,7 +555,7 @@ def test_a_recheck_set_takes_only_its_own_delay(tmp_path, capsys):
     argv = ["pilot", "--method", "demos", "--delay-ms", "0", "--recheck", "1", "--runs-dir", str(tmp_path)]
     assert takeover.main(argv) == 1
     assert "set 1 is 10 attempts with --method demos --delay-ms 400" in capsys.readouterr().err
-    used = {takeover.CONDITIONS.index(Condition(m, d)) for m, d in (("demos", 0), ("demos", 400), ("takeovers", 0))}
+    used = {takeover.PILOT_CELLS.index(Condition(m, d)) for m, d in (("demos", 0), ("demos", 400), ("takeovers", 0))}
     assert not set(takeover.RECHECK_CELLS) & (used | {9})
 
 

@@ -1,7 +1,7 @@
 """Train and score the delay study's policies on Kaggle, so the operator's computer only records.
 
-  bundle   on the computer: a zip with the code, the simulator model and either the starting checkpoint (pilot) or the six
-           condition datasets of `rll.takeover_data build` (main study)
+  bundle   on the computer: a zip with the code, the simulator model and either the starting checkpoint (pilot) or the two
+           method datasets of `rll.takeover_data build` (main study)
   start    on Kaggle: score the starting checkpoint at 800 steps on the development seeds (a pilot gate)
   run      on Kaggle: for every condition and training seed, train ACT and score it on the 200 delay-study seeds
 
@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONDITIONS = tuple(f"{method}-{ms}" for method in ("demos", "takeovers") for ms in (0, 200, 400))
+CONDITIONS = ("takeovers-0", "handback-0")
 TRAINING_SEEDS = tuple(range(5))
 STEPS, BATCH_SIZE, MAX_STEPS = 20_000, 8, 800      # 800 control steps is 40 s
 TASK = "sort-right"

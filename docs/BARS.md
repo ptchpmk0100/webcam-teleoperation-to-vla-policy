@@ -600,3 +600,11 @@ Also read from these folders: a control step took 58 to 63 ms at the median, not
 
 ## Amendment 2026-12-31 (19:21 CET), before any counted rescue: no added delay
 The operator chose to drop the added delay from the main study, after gate 2 was not met on either reading. Both rescue methods are compared at 0 ms only, and no claim is made about delay. A delay comparison later would be a new entry with its own gate.
+
+## Amendment 2026-12-31 (19:45 CET), before the first main block: one operator, four blocks
+Fixed after the rescue pilot, which was read first. Only one operator (the author of the pilot) records; every result is named as one operator's.
+- **Blocks:** four of 20 minutes, in the order `takeovers`, `handback`, `handback`, `takeovers` (`rll.takeover record --block 1` to `4`). Blocks 1 and 2 share the cube layouts of the first 200 operator seeds, blocks 3 and 4 the next 200. Always `--auto-turn` and full screen, all objects, no added delay. Take over as fixed on 2026-12-31 (18:50 CET).
+- **Work bar:** driving plus waiting seconds of all rescue attempts of a method's two blocks, divided by its rescues that ended sorted (attempts cut off by the end of a block not counted). `handback` needs at least 20% less than `takeovers`, and the 95% interval of the ratio, from resampling rescue attempts, lies below 1 (`rll.takeover_report work`).
+- **Training:** for each method the starting demonstrations plus its stored rescue parts, ACT, same recipe, training seeds 0 to 4, 10 runs (`tools/kaggle_delay_study.py`). Pauses in the recordings are kept as they are. A handed-back part ends with the cube held, so it is exported although it does not end sorted.
+- **Learning bar:** `handback` is not worse than `takeovers` if both 95% intervals (over training runs, and over the 200 test layouts) of its success minus `takeovers`' lie above -10 points (`rll.takeover_report learning`). On made-up data with two equal methods this passes about 8 times in 10.
+- **Chosen, not measured:** the 20% and the 10 points, unchanged from the draft rules.
