@@ -695,7 +695,9 @@ def webcam_operators(model, condition: Condition, device: int = 0, size: tuple[i
                 assist = seen.info.get("assist", "off")
                 banner = "SORTED!" if seen.sorted else ""
                 left = None if deadline is None else deadline - now
-                cv2.imshow(WINDOW, display.compose(preview(image) if ok else None, _lines(seen, state, condition, left),
+                lines = _lines(seen, state, condition, left)
+                lines[0] += f"   {now - began:.0f} s"              # the take-over rule counts from here
+                cv2.imshow(WINDOW, display.compose(preview(image) if ok else None, lines,
                                                                 assist=assist, banner=banner))
                 state["can_hand_back"], state["hand_back"] = can_hand_back(seen), False
                 if not apply_key(cv2.waitKey(1) & 0xFF, state, condition.method):
