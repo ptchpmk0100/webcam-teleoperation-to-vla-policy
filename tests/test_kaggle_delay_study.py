@@ -131,3 +131,15 @@ def test_the_notebook_is_clean_and_compiles():
     for cell in cells:
         ast.parse("".join(cell["source"]))
     assert "lerobot[training,transformers-dep]==0.7.0" in "".join(cells[1]["source"])
+
+
+def test_only_one_method_can_be_run_and_a_trained_policy_is_scored_not_trained(tmp_path, fake_run, capsys):
+    calls, _ = fake_run
+    job = tmp_path / "earlier" / "takeovers-0-seed0" / "sort-right_act_135-train" / "checkpoints" / "020000" / "pretrained_model"
+    job.mkdir(parents=True)
+    (job / "model.safetensors").write_text("x")
+    assert tool.trained_before([tmp_path / "earlier"], "takeovers-0-seed0") == job
+    assert tool.trained_before([tmp_path / "earlier"], "takeovers-0-seed1") is None
+    assert tool.run(tmp_path / "out", tmp_path, "py", [tmp_path / "earlier"], 2, 11, 1.5, ["takeovers-0"]) == 0
+    assert {condition for _, condition, _ in calls} == {"takeovers-0"} and len(calls) == 5
+    assert "the study is complete" in capsys.readouterr().out

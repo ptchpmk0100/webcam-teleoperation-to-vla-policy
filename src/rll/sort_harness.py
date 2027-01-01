@@ -112,11 +112,14 @@ def run_episode(env, policy, seed: int, tray: str, *, privileged: bool = False, 
         policy.reset()
     wants_images = bool(getattr(policy, "needs_image", False))
     call_ms = []
+    # A chunking policy reads the pictures only when it predicts. RLL_RENDER_EVERY=n_action_steps draws just those.
+    every, images = int(os.environ.get("RLL_RENDER_EVERY", "1")), None
     for step in range(max_steps):
         view = dict(obs) if privileged else {"joint_pos": obs["joint_pos"]}
         view["sentence"] = env.task
         if wants_images or record is not None:
-            images = {camera: env.render(camera) for camera in CAMERAS}
+            if record is not None or step % every == 0:
+                images = {camera: env.render(camera) for camera in CAMERAS}
             if wants_images:
                 view["images"] = images
             if record is not None:

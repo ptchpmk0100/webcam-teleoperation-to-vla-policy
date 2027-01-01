@@ -113,13 +113,15 @@ def prepare(condition: str, work: Path, sim: str) -> Path:
 
 def score(checkpoint: Path, seeds: str, out: Path, sim: str, device: str, max_steps: int = MAX_STEPS) -> dict:
     server = shlex.join([sys.executable, str(ROOT / "tools" / "lerobot_policy_server.py"), "--checkpoint", str(checkpoint), "--device", device, "--cameras", "front,wrist"])
+    config = checkpoint / "config.json"
+    every = json.loads(config.read_text()).get("n_action_steps", 1) if config.is_file() else 1      # pictures it reads
     _call([sim, "-m", "rll.sort_harness", "score", "--policy", f"pipe:{server}", "--tray", "right", "--seeds", seeds,
-           "--max-steps", str(max_steps), "--runs-dir", str(out / "score")], out / "score.log")
+           "--max-steps", str(max_steps), "--runs-dir", str(out / "score")], out / "score.log", RLL_RENDER_EVERY=str(every))
     return json.loads((_only(out / "score", "*-sort-harness") / "result.json").read_text())
 
 
 def one(condition: str, seed: int, data: Path, out: Path, sim: str, *, device: str = "cuda", steps: int = STEPS,
-        batch_size: int = BATCH_SIZE, seeds: str = "delay-dev", max_steps: int = MAX_STEPS) -> None:
+        batch_size: int = BATCH_SIZE, seeds: str = "delay-dev", max_steps: int = MAX_STEPS, trained: Path | None = None) -> None:
     """Train one policy and score it. `result.json` is written last, so its presence means the job is finished."""
     sys.path.insert(0, str(ROOT / "tools"))
     import colab_train
@@ -130,9 +132,11 @@ def one(condition: str, seed: int, data: Path, out: Path, sim: str, *, device: s
         raise Bad(f"{folder} already exists; results are never overwritten")
     folder.mkdir(parents=True)
     episodes = json.loads((data / "meta" / "info.json").read_text())["total_episodes"]
-    if colab_train.run_training(TASK, episodes, data, folder, steps=steps, batch_size=batch_size, seed=seed) != 0:
-        raise Bad(f"training {folder.name} failed; see {folder / f'{TASK}_act_{episodes}.log'}")
     last = folder / f"{TASK}_act_{episodes}-train" / "checkpoints" / f"{steps:06d}"
+    if trained is not None:                                               # a policy an earlier session trained: score it only
+        shutil.copytree(trained, last / "pretrained_model")
+    elif colab_train.run_training(TASK, episodes, data, folder, steps=steps, batch_size=batch_size, seed=seed) != 0:
+        raise Bad(f"training {folder.name} failed; see {folder / f'{TASK}_act_{episodes}.log'}")
     shutil.rmtree(last / "training_state", ignore_errors=True)            # optimizer state: two thirds of the disk space
     result = score(last / "pretrained_model", seeds, folder, sim, device, max_steps)
     result["delay_study"] = {"condition": condition, "training_seed": seed, "episodes": episodes, "steps": steps, "batch_size": batch_size,
@@ -148,8 +152,26 @@ def jobs(done: list[Path]) -> list[tuple[str, int]]:
     return [(c, s) for s in TRAINING_SEEDS for c in CONDITIONS if f"{c}-seed{s}" not in finished]
 
 
-def run(out: Path, work: Path, sim: str, done: list[Path], gpus: int, hours: float, first_job_hours: float) -> int:
-    began, todo = time.time(), jobs([*done, out])
+def trained_before(done: list[Path], job: str, steps: int = STEPS) -> Path | None:
+    """The finished checkpoint of `job` in an earlier session's output, if there is one."""
+    for folder in done:
+        for path in folder.rglob(f"{job}/*-train/checkpoints/{steps:06d}/pretrained_model"):
+            if (path / "model.safetensors").is_file():
+                return path
+    return None
+
+
+def draw(work: Path, sim: str, only: list[str] | None = None) -> int:
+    """Draw and export the datasets without training, for a session without a GPU."""
+    for condition in only or CONDITIONS:
+        print(f"drawing {condition}", flush=True)
+        print(f"DRAWN: {prepare(condition, work, sim)}", flush=True)
+    return 0
+
+
+def run(out: Path, work: Path, sim: str, done: list[Path], gpus: int, hours: float, first_job_hours: float,
+        only: list[str] | None = None) -> int:
+    began, todo = time.time(), [job for job in jobs([*done, out]) if not only or job[0] in only]
     if not todo:
         print("nothing left to do: all runs are scored")
         return 0
@@ -179,10 +201,13 @@ def run(out: Path, work: Path, sim: str, done: list[Path], gpus: int, hours: flo
             command = [sys.executable, str(Path(__file__).resolve()), "one", "--condition", condition, "--seed", str(seed),
                        "--data", str(folder), "--out", str(out), "--sim-python", sim]
             env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu)}
+            earlier = trained_before(done, f"{condition}-seed{seed}")
+            if earlier is not None:
+                command += ["--trained", str(earlier)]
             code = subprocess.run(command, env=env, check=False).returncode
             if code != 0:
                 failures.append(f"{condition}-seed{seed}")
-            else:
+            elif earlier is None:                                      # scoring alone says nothing about a job's length
                 timed.append(time.time() - started)
 
     threads = [threading.Thread(target=worker, args=(gpu,)) for gpu in range(gpus)]
@@ -191,7 +216,7 @@ def run(out: Path, work: Path, sim: str, done: list[Path], gpus: int, hours: flo
     for thread in threads:
         thread.join()
     pool.shutdown(cancel_futures=True)
-    left = len(jobs([*done, out]))
+    left = len([job for job in jobs([*done, out]) if not only or job[0] in only])
     print(f"{'FAIL: ' + ', '.join(failures) if failures else 'OK'}; {left} runs left" + ("" if left else ": the study is complete"))
     return 1 if failures else 0
 
@@ -206,6 +231,12 @@ def main(argv=None) -> int:
     s = sub.add_parser("start")
     r = sub.add_parser("run")
     o = sub.add_parser("one")
+    d = sub.add_parser("draw")
+    d.add_argument("--work", type=Path, required=True)
+    d.add_argument("--sim-python", required=True)
+    for p in (d, r):
+        p.add_argument("--only", action="append", choices=CONDITIONS)
+    o.add_argument("--trained", type=Path)
     for p in (s, r, o):
         p.add_argument("--out", type=Path, required=True)
         p.add_argument("--sim-python", required=True)
@@ -222,11 +253,13 @@ def main(argv=None) -> int:
         if args.command == "bundle":
             bundle(args.out, args.checkpoint, args.datasets)
             return 0
+        if args.command == "draw":
+            return draw(args.work, args.sim_python, args.only)
         args.out.mkdir(parents=True, exist_ok=True)
         if args.command == "run":
-            return run(args.out, args.work, args.sim_python, args.done, args.gpus, args.hours, args.first_job_hours)
+            return run(args.out, args.work, args.sim_python, args.done, args.gpus, args.hours, args.first_job_hours, args.only)
         if args.command == "one":
-            one(args.condition, args.seed, args.data, args.out, args.sim_python)
+            one(args.condition, args.seed, args.data, args.out, args.sim_python, trained=args.trained)
             return 0
         cell = score(ROOT / "start_checkpoint", "dev", args.out, args.sim_python, "cuda")["trays"][0]
         print(f"STARTING POLICY: {cell['successes']}/{cell['n']} sorted at {MAX_STEPS} steps (gate: 30 to 70 of 100)")

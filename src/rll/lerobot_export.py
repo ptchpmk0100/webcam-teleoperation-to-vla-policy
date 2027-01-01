@@ -28,6 +28,8 @@ import argparse
 import hashlib
 import io
 import json
+import multiprocessing
+import os
 import sys
 import time
 from pathlib import Path
@@ -94,20 +96,51 @@ def _validate_images(folder: Path, dataset: Path, entries, episodes) -> list[np.
         raise ValueError(f"invalid images input: {err}") from err
 
 
-def _sort_renderer(episodes):
-    """A function of the episode index that renders both sorting cameras from its stored pre-action states."""
-    from rll.sort_scene import CAMERAS, SortEnv
+def _render_states(env, qposes, qvels) -> dict[str, np.ndarray]:
+    from rll.sort_scene import CAMERAS
 
-    env = SortEnv()
+    frames = {camera: [] for camera in CAMERAS}
+    for qpos, qvel in zip(qposes, qvels, strict=True):
+        env.data.qpos[:] = qpos
+        env.data.qvel[:] = qvel
+        for camera in CAMERAS:
+            frames[camera].append(env.render(camera))
+    return {camera: np.asarray(frames[camera], dtype=np.uint8) for camera in CAMERAS}
+
+
+_WORKER_ENV = {}
+
+
+def _worker_render(states) -> dict[str, np.ndarray]:
+    from rll.sort_scene import SortEnv
+
+    if not _WORKER_ENV:
+        _WORKER_ENV["env"] = SortEnv()
+    return _render_states(_WORKER_ENV["env"], *states)
+
+
+def _sort_renderer(episodes):
+    """A function of the episode index that renders both sorting cameras from its stored pre-action states. With
+    RLL_RENDER_WORKERS above 1, that many processes draw ahead of the caller, who asks for the episodes in order."""
+    workers = int(os.environ.get("RLL_RENDER_WORKERS", "1"))
+    if workers <= 1:
+        from rll.sort_scene import SortEnv
+
+        env = SortEnv()
+        return lambda i: _render_states(env, episodes[i].qpos, episodes[i].qvel)
+
+    os.environ["LP_NUM_THREADS"] = "1"                  # software rendering: one thread per process
+    pool, waiting = multiprocessing.get_context("spawn").Pool(workers), {}
 
     def render(i: int) -> dict[str, np.ndarray]:
-        frames = {camera: [] for camera in CAMERAS}
-        for qpos, qvel in zip(episodes[i].qpos, episodes[i].qvel, strict=True):
-            env.data.qpos[:] = qpos
-            env.data.qvel[:] = qvel
-            for camera in CAMERAS:
-                frames[camera].append(env.render(camera))
-        return {camera: np.asarray(frames[camera], dtype=np.uint8) for camera in CAMERAS}
+        for j in range(i, min(i + 2 * workers, len(episodes))):        # a short window: pictures are large
+            if j not in waiting:
+                waiting[j] = pool.apply_async(_worker_render, ((episodes[j].qpos, episodes[j].qvel),))
+        frames = waiting.pop(i).get()
+        print(f"drawn {i + 1}/{len(episodes)} episodes", flush=True)
+        if i == len(episodes) - 1:
+            pool.close()
+        return frames
 
     return render
 
