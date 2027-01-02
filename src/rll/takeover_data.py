@@ -40,6 +40,7 @@ from rll.takeover import (
     HAND_BACK_LIFT,
     SENTENCE,
     TRAY,
+    extra_plan,
     plan,
     recorded_blocks,
 )
@@ -78,7 +79,9 @@ def starting_demos(run: Path) -> list[Episode]:
 
 
 def _block_folders(runs_dir: Path) -> dict[int, Path]:
-    found, blocks = recorded_blocks(runs_dir), {b.number: b for b in plan()}
+    extra = {b.number for b in extra_plan()}
+    found = {n: folder for n, folder in recorded_blocks(runs_dir).items() if n not in extra}
+    blocks = {b.number: b for b in plan()}
     missing = [n for n in blocks if n not in found]
     if missing:
         raise ValueError(f"{len(missing)} of {len(blocks)} blocks are not recorded yet, first block {missing[0]}")

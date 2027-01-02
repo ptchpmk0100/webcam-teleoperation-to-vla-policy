@@ -293,6 +293,10 @@ def test_the_plan_is_fixed_balanced_and_gives_every_condition_the_same_layouts()
         mine = [b for b in blocks if b.round == round_]
         assert {b.condition for b in mine} == set(takeover.CONDITIONS) and len({b.seeds for b in mine}) == 1
     assert len({s for b in blocks for s in b.seeds}) == 400
+    extra = takeover.extra_plan()
+    assert [(b.number, b.round, b.condition.name) for b in extra] == [(5, 3, "handback-0"), (6, 3, "takeovers-0")]
+    assert extra[0].seeds == extra[1].seeds and len(extra[0].seeds) == 200
+    assert not set(extra[0].seeds) & {s for b in blocks for s in b.seeds}
 
 
 def test_the_delay_blocks_of_seeds_share_nothing_with_any_other_block():
@@ -333,7 +337,7 @@ def test_dry_run_command_writes_a_synthetic_block_that_the_study_does_not_count(
 
 
 @pytest.mark.parametrize("argv, message", [
-    (["record", "--block", "5"], "--block is 1 to 4"),
+    (["record", "--block", "7"], "--block is 1 to 6"),
     (["record", "--block", "2"], "the order is fixed: block 1 comes first"),
     (["record", "--block", "1"], "needs --policy"),
     (["record", "--block", "1", "--minutes", "5"], "dry runs only"),
@@ -439,6 +443,13 @@ def test_build_merges_the_two_blocks_of_each_method_after_the_starting_demos(env
         assert len(data.episodes) == 1 + record["conditions"][condition.name]["operator_episodes"] >= 4
         rounds = [(e.seed - 8_200) // 200 for e in data.episodes[1:]]
         assert rounds == sorted(rounds) and set(rounds) == {0, 1}
+    assert "extra pair" not in takeover_report.work_report(runs)
+    for b in takeover.extra_plan():
+        _block(env, runs / f"s-delay-block-{b.number:02d}", b.condition, 200, {"block": b.number, "round": b.round}, b.seeds)
+    report = takeover_report.work_report(runs)
+    assert "extra pair" in report and report.count("H was pressed in") == 2
+    again = json.loads((takeover_data.build(tmp_path / "start", runs) / "datasets.json").read_text())   # the extra pair stays out
+    assert {n: c["operator_episodes"] for n, c in again["conditions"].items()} == {n: c["operator_episodes"] for n, c in record["conditions"].items()}
     for name in ("takeovers-0", "handback-0"):          # handed-back parts end with the cube held, and are labelled too
         labels = takeover_data.label(out / name / "dataset", tmp_path / "labels")
         assert task_sentences.check(labels / "tasks.json") == 0            # what the export checks first

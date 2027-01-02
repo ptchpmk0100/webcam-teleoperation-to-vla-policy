@@ -30,6 +30,7 @@ from rll.takeover import (
     PILOT_ATTEMPTS,
     RECHECK_DELAYS,
     TRAY,
+    extra_plan,
     plan,
     recorded_blocks,
 )
@@ -154,16 +155,26 @@ def work_report(runs_dir: Path) -> str:
     missing = [b.number for b in plan() if b.number not in found]
     if missing:
         raise ReportError(f"block {missing[0]} is not recorded yet")
+    lines = _work_lines(found, plan())
+    if all(b.number in found for b in extra_plan()):
+        lines += ["", "extra pair (blocks 5 and 6), on its own:", *_work_lines(found, extra_plan())]
+    return "\n".join(lines)
+
+
+def _work_lines(found: dict[int, Path], blocks) -> list[str]:
     attempts = []
-    for block in plan():
+    for block in blocks:
         data = json.loads((found[block.number] / BLOCK_FILE).read_text())
         attempts += [{**a, "method": data["method"]} for a in data["attempts"]]
     r = work_of(attempts)
+    rescued = [a for a in attempts if a["method"] == "handback" and a["parts"] and a["outcome"] != "cut off"]
+    handed = sum(any(part.get("end") == "handed back" for part in a["parts"]) for a in rescued)
     lines = [f"{m:10s} {r['sorted'][m]} of {r['rescues'][m]} rescues sorted, {r['seconds_per_sorted_rescue'][m]:.1f} s of work per sorted rescue"
              for m in ("takeovers", "handback")]
     lines += [f"handback needs {100 * (1 - r['ratio']):.0f}% less work (ratio {r['ratio']:.2f}, 95% {r['interval'][0]:.2f} to {r['interval'][1]:.2f})",
-              f"BAR {'MET' if r['met'] else 'NOT MET'}: at least 20% less, the interval below 1"]
-    return "\n".join(lines)
+              f"BAR {'MET' if r['met'] else 'NOT MET'}: at least 20% less, the interval below 1",
+              f"H was pressed in {handed} of {len(rescued)} handback rescues"]
+    return lines
 
 
 def learning_report(scores: dict[str, np.ndarray], resample_seed: int = 0) -> tuple[str, dict]:

@@ -68,6 +68,7 @@ RESCUES = ("takeovers", "handback")          # the policy starts, the operator s
 HAND_BACK_LIFT = 0.05                        # metres between the table and the cube's lowest point
 BLOCK_MINUTES = 20.0
 BLOCK_ORDER = ("takeovers", "handback", "handback", "takeovers")      # A B B A, so practice favours neither
+EXTRA_ORDER = ("handback", "takeovers")      # the extra pair, round 3: practice, if any, favours takeovers
 SEEDS_PER_ROUND = 200                        # a round is one block of each method, on the same cube layouts
 PILOT_ATTEMPTS = 10
 RECHECK_DELAYS = (400, 0, 400, 0)             # the second reading of pilot gate 2: demos, in this order (docs/BARS.md)
@@ -103,8 +104,8 @@ PILOT_CELLS = tuple(Condition(m, d) for m in ("demos", "takeovers") for d in ROU
 
 @dataclass(frozen=True)
 class Block:
-    number: int                              # 1 to 4, the order in which they are recorded
-    round: int                               # 1 or 2
+    number: int                              # 1 to 6, the order in which they are recorded
+    round: int                               # 1 or 2, 3 for the extra pair
     condition: Condition
 
     @property
@@ -116,6 +117,11 @@ class Block:
 
 def plan() -> tuple[Block, ...]:
     return tuple(Block(n, (n + 1) // 2, Condition(method, 0)) for n, method in enumerate(BLOCK_ORDER, start=1))
+
+
+def extra_plan() -> tuple[Block, ...]:
+    """Blocks 5 and 6 (docs/BARS.md, 2027-01-02). Reported beside the four of `plan()`, never pooled into its result."""
+    return tuple(Block(n, 3, Condition(method, 0)) for n, method in enumerate(EXTRA_ORDER, start=len(BLOCK_ORDER) + 1))
 
 
 # ---- what crosses the link ---------------------------------------------------------------------------------------------
@@ -811,7 +817,7 @@ def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = _ArgumentParser(prog="rll.takeover", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("plan", help="print the 18 blocks in order")
+    sub.add_parser("plan", help="print the blocks in order")
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--policy", default=None, help="the starting policy of a takeovers block, e.g. lerobot:CHECKPOINT_DIR")
     shared.add_argument("--runs-dir", type=Path, default=Path("runs"))
@@ -835,7 +841,7 @@ def main(argv=None) -> int:
     try:
         args = parser.parse_args(argv)
         if args.command == "plan":
-            for block in plan():
+            for block in (*plan(), *extra_plan()):
                 print(f"block {block.number:2d}  round {block.round}  {block.condition.name:14s} seeds {block.seeds[0]}-{block.seeds[-1]}")
             return 0
         args.camera_size = _size(args.camera_size)
@@ -867,7 +873,7 @@ def main(argv=None) -> int:
                 seeds, name = DELAY_PILOT_SEEDS[first:first + PILOT_ATTEMPTS], f"delay-recheck-{args.recheck}"
                 record["recheck"] = args.recheck
             return _run(args, argv, condition, seeds, name, {"attempts": args.attempts}, record)
-        blocks = {b.number: b for b in plan()}
+        blocks = {b.number: b for b in (*plan(), *extra_plan())}
         if args.block not in blocks:
             raise ValueError(f"--block is 1 to {len(blocks)}")
         if args.minutes is not None and not (args.dry_run and math.isfinite(args.minutes) and args.minutes > 0):
