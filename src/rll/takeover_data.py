@@ -2,6 +2,7 @@
 
   python -m rll.takeover_data check BLOCK_FOLDER...                  replay every stored episode; exit 0 only if all sort the cube
   python -m rll.takeover_data build --start RUN --runs-dir runs      merge each method's two blocks after the starting demos
+  python -m rll.takeover_data clean --datasets DIR --runs-dir runs   retraining sets with hand-back rescues only
   python -m rll.takeover_data label DATASET --runs-dir DIR           tasks.json for `rll.lerobot_export`, where the dataset is now
 
 `check` puts the simulator in the stored start state, plays the stored joint targets and asks the simulator whether the cube is in
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -119,6 +121,45 @@ def build(start: Path, runs_dir: Path) -> Path:
     return out
 
 
+def _handed_back_parts(folder: Path) -> list[Episode]:
+    """The stored episodes of a block that ended with H, in recording order."""
+    attempts = json.loads((folder / BLOCK_FILE).read_text())["attempts"]
+    ends = [part["end"] for a in attempts if a["stored"] for part in a["parts"] if part.get("steps", 1)]
+    episodes = read_dataset(folder / "dataset").episodes
+    return [e for e, end in zip(episodes, ends, strict=True) if end == "handed back"]
+
+
+def clean_handback(datasets: Path, runs_dir: Path) -> Path:
+    """The retraining sets of docs/BARS.md, 2027-01-02: `takeovers` as it was; `handback` is the starting demonstrations,
+    every handed-back rescue of blocks 2 and 3, and as many of block 5's first ones as it takes to keep the episode count."""
+    old = json.loads((Path(datasets) / DATASETS_FILE).read_text())
+    found, env = recorded_blocks(runs_dir), SortEnv()
+    missing = [n for n in (2, 3, 5) if n not in found]
+    if missing:
+        raise ValueError(f"block {missing[0]} is not recorded yet")
+    for number in (2, 3, 5):
+        n, bad = check(found[number], env)
+        if bad:
+            raise ValueError(f"block {number}: {len(bad)} of {n} episodes do not replay, first {bad[0]}")
+    demos = read_dataset(Path(datasets) / "handback-0" / "dataset").episodes[:old["start_episodes"]]
+    before = old["conditions"]["handback-0"]["operator_episodes"]
+    kept = _handed_back_parts(found[2]) + _handed_back_parts(found[3])
+    extra = _handed_back_parts(found[5])[:before - len(kept)]
+    if len(kept) + len(extra) != before:
+        raise ValueError(f"block 5 has too few handed-back rescues: {before - len(kept)} are needed, {len(extra)} are there")
+    out = new_run_folder(runs_dir, "delay-datasets-clean")
+    shutil.copytree(Path(datasets) / "takeovers-0", out / "takeovers-0")
+    writer = DatasetWriter(out / "handback-0" / "dataset")
+    for episode in [*demos, *kept, *extra]:
+        writer.add(episode)
+    writer.close({"task": "sort", "tray": TRAY, "condition": "handback-0"})
+    old["conditions"]["handback-0"] = {"blocks": [str(found[n].resolve()) for n in (2, 3, 5)], "operator_episodes": before,
+                                       "operator_steps": sum(e.steps for e in [*kept, *extra])}
+    old["handback_clean"] = {"from_blocks_2_and_3": len(kept), "from_block_5": len(extra)}
+    (out / DATASETS_FILE).write_text(json.dumps(old, indent=2) + "\n")
+    return out
+
+
 def label(dataset: Path, runs_dir: Path) -> Path:
     """`tasks.json` naming the study's sentence for every episode of `dataset`. It holds the dataset's path, so it is written on
     the machine that exports."""
@@ -147,6 +188,9 @@ def main(argv=None) -> int:
     bld = sub.add_parser("build", help="one dataset per condition, from all 4 blocks")
     bld.add_argument("--start", type=Path, required=True, help="run folder of the scripted noisy sorting demonstrations")
     bld.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    cln = sub.add_parser("clean", help="the retraining sets with hand-back rescues only (needs block 5)")
+    cln.add_argument("--datasets", type=Path, required=True)
+    cln.add_argument("--runs-dir", type=Path, default=Path("runs"))
     lab = sub.add_parser("label", help="write tasks.json for a dataset of the study")
     lab.add_argument("dataset", type=Path)
     lab.add_argument("--runs-dir", type=Path, default=Path("runs"))
@@ -154,6 +198,9 @@ def main(argv=None) -> int:
     try:
         if args.command == "build":
             print(f"PASS: written to {build(args.start, args.runs_dir)}")
+            return 0
+        if args.command == "clean":
+            print(f"PASS: written to {clean_handback(args.datasets, args.runs_dir)}")
             return 0
         if args.command == "label":
             print(f"PASS: written to {label(args.dataset, args.runs_dir)}")

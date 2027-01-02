@@ -450,6 +450,13 @@ def test_build_merges_the_two_blocks_of_each_method_after_the_starting_demos(env
     assert "extra pair" in report and report.count("H was pressed in") == 2
     again = json.loads((takeover_data.build(tmp_path / "start", runs) / "datasets.json").read_text())   # the extra pair stays out
     assert {n: c["operator_episodes"] for n, c in again["conditions"].items()} == {n: c["operator_episodes"] for n, c in record["conditions"].items()}
+    wanted = record["conditions"]["handback-0"]["operator_episodes"]
+    clean = takeover_data.clean_handback(out, runs)
+    mine = read_dataset(clean / "handback-0" / "dataset").episodes[1:]
+    assert len(mine) == wanted and (clean / "takeovers-0" / "dataset" / "manifest.json").is_file()
+    assert {(e.seed - 8_200) // 200 for e in mine} <= {0, 1, 2}
+    labels = takeover_data.label(clean / "handback-0" / "dataset", tmp_path / "labels-clean")
+    assert task_sentences.check(labels / "tasks.json") == 0
     for name in ("takeovers-0", "handback-0"):          # handed-back parts end with the cube held, and are labelled too
         labels = takeover_data.label(out / name / "dataset", tmp_path / "labels")
         assert task_sentences.check(labels / "tasks.json") == 0            # what the export checks first
